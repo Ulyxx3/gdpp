@@ -155,18 +155,22 @@ namespace gdpp::ui {
 
         auto const& st = session.state();
         const bool isAutoplay = (st.mode == gdpp::core::SessionMode::Autoplay);
+        const bool isRecBot = (st.mode == gdpp::core::SessionMode::RecordBot);
 
         // Update PP / mode text only when displayed string changes.
         if (m_ppLabel) {
             std::string ppText = isAutoplay
                 ? "AUTOPLAY (UNRANKED)"
-                : (st.isRated
-                    ? fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP)
-                    : "UNRATED (0 PP)");
+                : (isRecBot
+                    ? "REC BOT (SAFE MODE)"
+                    : (st.isRated
+                        ? fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP)
+                        : "UNRATED (0 PP)"));
             if (ppText != m_lastPPText) {
                 m_lastPPText = std::move(ppText);
                 m_ppLabel->setString(m_lastPPText.c_str());
                 if (isAutoplay) m_ppLabel->setColor({145, 225, 255});
+                else if (isRecBot) m_ppLabel->setColor({255, 165, 110});
                 else m_ppLabel->setColor(st.isRated ? ccColor3B{255, 255, 255} : ccColor3B{200, 206, 218});
             }
         }
@@ -182,6 +186,13 @@ namespace gdpp::ui {
                     st.progressPct
                 );
                 metaColor = st.autoplayHolding ? ccColor3B{115, 255, 160} : ccColor3B{195, 215, 240};
+            } else if (isRecBot) {
+                metaText = fmt::format(
+                    "Clicks: {} | {:.1f}%",
+                    st.recordedInputCount,
+                    st.progressPct
+                );
+                metaColor = {255, 220, 185};
             } else if (!st.isRated) {
                 metaText = fmt::format("Sim: {:.1f} | Miss: {}", st.currentPP, st.totalNoclipMisses);
                 metaColor = {205, 212, 225};
@@ -204,6 +215,12 @@ namespace gdpp::ui {
                 m_lastStatus = static_cast<gdpp::core::ChokeHudStatus>(200);
                 m_statusPill->setString("BOT");
                 m_statusPill->setColor({145, 225, 255});
+            }
+        } else if (isRecBot && m_statusPill) {
+            if (m_lastStatus != static_cast<gdpp::core::ChokeHudStatus>(201)) {
+                m_lastStatus = static_cast<gdpp::core::ChokeHudStatus>(201);
+                m_statusPill->setString("REC");
+                m_statusPill->setColor({255, 125, 115});
             }
         } else if (m_statusPill && st.chokeHudStatus != m_lastStatus) {
             m_lastStatus = st.chokeHudStatus;

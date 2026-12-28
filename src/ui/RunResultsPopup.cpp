@@ -16,7 +16,8 @@ namespace gdpp::ui {
         std::optional<gdpp::core::LevelDifficultyProfile> profile,
         std::string levelName,
         ActionCallback onRetry,
-        ActionCallback onExitLevel
+        ActionCallback onExitLevel,
+        ActionCallback onWatchRecorded
     ) {
         auto* ret = new RunResultsPopup();
         if (ret && ret->init(
@@ -24,7 +25,8 @@ namespace gdpp::ui {
                 std::move(profile),
                 std::move(levelName),
                 std::move(onRetry),
-                std::move(onExitLevel))) {
+                std::move(onExitLevel),
+                std::move(onWatchRecorded))) {
             ret->autorelease();
             return ret;
         }
@@ -37,7 +39,8 @@ namespace gdpp::ui {
         std::optional<gdpp::core::LevelDifficultyProfile> profile,
         std::string levelName,
         ActionCallback onRetry,
-        ActionCallback onExitLevel
+        ActionCallback onExitLevel,
+        ActionCallback onWatchRecorded
     ) {
         if (!Popup::init(384.f, 256.f)) {
             return false;
@@ -47,24 +50,28 @@ namespace gdpp::ui {
         m_levelName = std::move(levelName);
         m_onRetry = std::move(onRetry);
         m_onExitLevel = std::move(onExitLevel);
+        m_onWatchRecorded = std::move(onWatchRecorded);
 
         this->setTitle(fmt::format("GD-PP Safe Mode: {}", m_levelName.empty() ? "Results" : m_levelName));
 
         auto size = m_mainLayer->getContentSize();
         float stars = profile.has_value() ? profile->starRating : 0.f;
 
-        // Hero PP score + percentage of max PP (or Autoplay / Unrated notice)
+        // Hero PP score + percentage of max PP (or RecordBot / Autoplay / Unrated notice)
         const bool isAutoplay = (m_state.mode == gdpp::core::SessionMode::Autoplay);
-        const bool isRated = !isAutoplay && m_state.isRated;
+        const bool isRecordBot = (m_state.mode == gdpp::core::SessionMode::RecordBot);
+        const bool isRated = !isAutoplay && !isRecordBot && m_state.isRated;
         float pctOfMax = (m_state.maxPossiblePP > 0.f)
             ? (m_state.currentPP / m_state.maxPossiblePP) * 100.f
             : 0.f;
 
-        std::string heroText = isAutoplay
-            ? "AUTOPLAY COMPLETE (0 PP)"
-            : (isRated
-                ? fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax)
-                : "0.0 PP — Unrated (No Ranked PP)");
+        std::string heroText = isRecordBot
+            ? "BOT RECORDED! (0 PP)"
+            : (isAutoplay
+                ? "AUTOPLAY COMPLETE (0 PP)"
+                : (isRated
+                    ? fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax)
+                    : "0.0 PP — Unrated (No Ranked PP)"));
         auto* heroPP = CCLabelBMFont::create(heroText.c_str(), "goldFont.fnt");
         heroPP->setScale(isRated ? 0.60f : 0.44f);
         heroPP->setPosition({size.width * 0.5f, size.height - 46.f});
@@ -72,7 +79,9 @@ namespace gdpp::ui {
 
         // Star Rating + Integrity badge
         std::string starText;
-        if (isAutoplay) {
+        if (isRecordBot) {
+            starText = fmt::format("{} inputs saved — Ready for .gdr2 & Watch Bot", m_state.recordedInputCount);
+        } else if (isAutoplay) {
             starText = fmt::format("{:.2f} * — Bot Playback Verification", stars);
         } else if (isRated) {
             starText = stars > 0.f ? fmt::format("{:.2f} * Difficulty", stars) : "Difficulty Unscanned";
@@ -112,7 +121,10 @@ namespace gdpp::ui {
         // Run integrity line
         std::string integrityText;
         ccColor3B integrityColor = {100, 245, 145};
-        if (isAutoplay) {
+        if (isRecordBot) {
+            integrityColor = {255, 195, 115};
+            integrityText = "Integrity: UNRANKED (Bot Recorder — Safe Mode)";
+        } else if (isAutoplay) {
             integrityColor = {145, 225, 255};
             integrityText = "Integrity: UNRANKED (Autoplay Mode)";
         } else if (!m_state.isRated) {
@@ -155,12 +167,13 @@ namespace gdpp::ui {
         retryBtn->setPosition({-110.f, 0.f});
         btnMenu->addChild(retryBtn);
 
-        const bool canSubmit = !isAutoplay && m_state.isRated && m_state.integrity.isRanked;
-        const char* submitTex = canSubmit ? "GJ_button_05.png" : "GJ_button_06.png";
-        auto* submitSpr = ButtonSprite::create("Submit Score", 104, true, "bigFont.fnt", submitTex, 26.f, 0.40f);
+        const bool canSubmit = !isAutoplay && !isRecordBot && m_state.isRated && m_state.integrity.isRanked;
+        const char* midLabel = isRecordBot ? "Watch Bot" : "Submit Score";
+        const char* midTex = isRecordBot ? "GJ_button_01.png" : (canSubmit ? "GJ_button_05.png" : "GJ_button_06.png");
+        auto* submitSpr = ButtonSprite::create(midLabel, 104, true, "bigFont.fnt", midTex, 26.f, 0.40f);
         auto* submitBtn = CCMenuItemSpriteExtra::create(submitSpr, this, menu_selector(RunResultsPopup::onSubmitPressed));
         submitBtn->setPosition({0.f, 0.f});
-        if (!canSubmit) {
+        if (!isRecordBot && !canSubmit) {
             submitBtn->setOpacity(150);
         }
         btnMenu->addChild(submitBtn);
@@ -188,7 +201,15 @@ namespace gdpp::ui {
         }
     }
 
-    void RunResultsPopup::onSubmitPressed(CCObject* /*sender*/) {
+    void RunResultsPopup::onSubmitPressed(CCObject* sender) {
+        if (m_state.mode == gdpp::core::SessionMode::RecordBot) {
+            if (m_actionTaken) return;
+            m_actionTaken = true;
+            auto cb = m_onWatchRecorded;
+            this->onClose(sender);
+            if (cb) cb();
+            return;
+        }
         if (m_submitting) {
             return;
         }

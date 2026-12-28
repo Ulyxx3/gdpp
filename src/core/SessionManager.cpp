@@ -49,6 +49,22 @@ namespace gdpp::core {
         m_levelName = std::move(levelName);
     }
 
+    void SessionManager::armForRecordBot(
+        int32_t levelId,
+        int32_t levelVersion,
+        std::string levelName,
+        int32_t starsCount
+    ) {
+        m_armed = true;
+        m_armedMode = SessionMode::RecordBot;
+        m_armedLevelId = levelId;
+        m_armedLevelVersion = levelVersion;
+        m_armedStarsCount = starsCount;
+        m_hasArmedStars = true;
+        m_armedAutoplayInputs.clear();
+        m_levelName = std::move(levelName);
+    }
+
     void SessionManager::disarm() {
         m_armed = false;
         m_armedMode = SessionMode::None;
@@ -87,8 +103,9 @@ namespace gdpp::core {
         std::optional<LevelDifficultyProfile> profile,
         std::optional<int32_t> starsCountOverride
     ) {
-        const SessionMode launchMode = (m_armed && m_armedMode == SessionMode::Autoplay)
-            ? SessionMode::Autoplay
+        const SessionMode launchMode = (m_armed &&
+                (m_armedMode == SessionMode::Autoplay || m_armedMode == SessionMode::RecordBot))
+            ? m_armedMode
             : SessionMode::SafeNoclipPP;
         const bool hadArmedStars = m_hasArmedStars;
         const int32_t armedStars = m_armedStarsCount;
@@ -110,6 +127,7 @@ namespace gdpp::core {
             ? sanitizeTickInputs(std::move(autoplayInputs))
             : std::vector<TickInput>{};
         m_autoplayCursor = 0;
+        m_recordedInputs.clear();
 
         m_state = LivePPRunState{};
         m_state.mode = launchMode;
@@ -117,6 +135,10 @@ namespace gdpp::core {
         m_state.levelVersion = levelVersion;
         if (launchMode == SessionMode::Autoplay) {
             m_state.starsCount = 0;
+            m_state.isRated = false;
+        } else if (launchMode == SessionMode::RecordBot) {
+            // Preserve starsCount for re-analyzing the recorded replay, while marking run non-ranked.
+            m_state.starsCount = starsCountOverride.has_value() ? *starsCountOverride : (hadArmedStars ? armedStars : 0);
             m_state.isRated = false;
         } else if (starsCountOverride.has_value()) {
             m_state.starsCount = *starsCountOverride;
@@ -131,18 +153,22 @@ namespace gdpp::core {
         m_state.active = true;
         m_state.completed = false;
         m_state.autoplayHolding = false;
+        m_state.recordedInputCount = 0;
 
+        const bool isBotMode = (launchMode == SessionMode::Autoplay || launchMode == SessionMode::RecordBot);
         m_ppEngine.loadProfile(m_profile);
         if (m_profile.has_value()) {
-            m_state.maxPossiblePP = (launchMode == SessionMode::Autoplay) ? 0.f : m_profile->maxPP;
+            m_state.maxPossiblePP = isBotMode ? 0.f : m_profile->maxPP;
             m_ppEngine.syncToState(m_state);
-            if (launchMode == SessionMode::Autoplay) {
+            if (isBotMode) {
                 m_state.maxPossiblePP = 0.f;
             }
         }
 
         if (launchMode == SessionMode::Autoplay) {
             m_state.integrity.addViolation("Autoplay");
+        } else if (launchMode == SessionMode::RecordBot) {
+            m_state.integrity.addViolation("RecordBot");
         } else if (!m_state.isRated) {
             m_state.integrity.addViolation("UnratedLevel");
         }
@@ -243,6 +269,14 @@ namespace gdpp::core {
                 if (v == "Autoplay") { hasAuto = true; break; }
             }
             if (!hasAuto) m_state.integrity.addViolation("Autoplay");
+        } else if (m_state.mode == SessionMode::RecordBot) {
+            m_state.maxPossiblePP = 0.f;
+            bool hasRec = false;
+            for (auto const& v : m_state.integrity.violations) {
+                if (v == "RecordBot") { hasRec = true; break; }
+            }
+            if (!hasRec) m_state.integrity.addViolation("RecordBot");
+            m_state.recordedInputCount = static_cast<uint32_t>(m_recordedInputs.size());
         } else if (!m_state.isRated) {
             bool hasUnrated = false;
             for (auto const& v : m_state.integrity.violations) {
@@ -369,6 +403,77 @@ namespace gdpp::core {
         return due;
     }
 
+    void SessionManager::seekAutoplay(uint32_t frame) {
+        m_autoplayCursor = 0;
+        while (m_autoplayCursor < m_autoplayInputs.size() &&
+               m_autoplayInputs[m_autoplayCursor].tick < frame) {
+            ++m_autoplayCursor;
+        }
+        m_state.autoplayHolding = this->isAutoplayButtonDownAt(frame, false);
+    }
+
+    bool SessionManager::isAutoplayButtonDownAt(uint32_t frame, bool isPlayer2) const noexcept {
+        for (auto it = m_autoplayInputs.rbegin(); it != m_autoplayInputs.rend(); ++it) {
+            if (it->tick <= frame && it->isPlayer2 == isPlayer2) {
+                return it->isPress;
+            }
+        }
+        return false;
+    }
+
+    uint32_t SessionManager::autoplayMaxFrame() const noexcept {
+        return m_autoplayInputs.empty() ? 0u : m_autoplayInputs.back().tick;
+    }
+
+    void SessionManager::recordBotInput(uint32_t tick, bool isPress, bool isPlayer2) {
+        if (!m_state.active || m_state.mode != SessionMode::RecordBot || m_state.completed) {
+            return;
+        }
+        m_recordedInputs.push_back(TickInput{
+            .tick = tick,
+            .isPress = isPress,
+            .isPlayer2 = isPlayer2
+        });
+        m_state.recordedInputCount = static_cast<uint32_t>(m_recordedInputs.size());
+    }
+
+    void SessionManager::rollbackRecordedInputsAfter(uint32_t checkpointTick) {
+        if (!m_state.active || m_state.mode != SessionMode::RecordBot) {
+            return;
+        }
+        std::erase_if(m_recordedInputs, [checkpointTick](TickInput const& inp) {
+            return inp.tick > checkpointTick;
+        });
+
+        auto wasHeld = [&](bool p2) -> bool {
+            for (auto it = m_recordedInputs.rbegin(); it != m_recordedInputs.rend(); ++it) {
+                if (it->tick <= checkpointTick && it->isPlayer2 == p2) {
+                    return it->isPress;
+                }
+            }
+            return false;
+        };
+
+        // Match eclipse_ulyx Bot::loadFromCheckpoint: release any held button at checkpoint frame
+        // so the respawned player state matches cleanly.
+        if (wasHeld(false)) {
+            m_recordedInputs.push_back(TickInput{.tick = checkpointTick, .isPress = false, .isPlayer2 = false});
+        }
+        if (wasHeld(true)) {
+            m_recordedInputs.push_back(TickInput{.tick = checkpointTick, .isPress = false, .isPlayer2 = true});
+        }
+        m_state.recordedInputCount = static_cast<uint32_t>(m_recordedInputs.size());
+    }
+
+    void SessionManager::clearRecordedInputs() {
+        m_recordedInputs.clear();
+        m_state.recordedInputCount = 0;
+    }
+
+    std::vector<TickInput> SessionManager::recordedInputs() const {
+        return sanitizeTickInputs(m_recordedInputs);
+    }
+
     void SessionManager::endSession() {
         m_armed = false;
         m_armedMode = SessionMode::None;
@@ -379,6 +484,7 @@ namespace gdpp::core {
         m_armedAutoplayInputs.clear();
         m_autoplayInputs.clear();
         m_autoplayCursor = 0;
+        m_recordedInputs.clear();
         m_levelName.clear();
         m_wouldDieTick = false;
         m_deadLastTick = false;

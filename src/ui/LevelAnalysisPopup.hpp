@@ -28,7 +28,8 @@ namespace gdpp::ui {
             ActionCallback onRescan,
             ProfileCallback onProfileUpdated,
             ActionCallback onPlayPP,
-            WatchBotCallback onWatchBot = nullptr
+            WatchBotCallback onWatchBot = nullptr,
+            ActionCallback onRecordBot = nullptr
         );
 
         void updateProfile(std::optional<gdpp::core::LevelDifficultyProfile> profile);
@@ -40,7 +41,8 @@ namespace gdpp::ui {
             ActionCallback onRescan,
             ProfileCallback onProfileUpdated,
             ActionCallback onPlayPP,
-            WatchBotCallback onWatchBot
+            WatchBotCallback onWatchBot,
+            ActionCallback onRecordBot
         );
 
         void onExit() override;
@@ -48,6 +50,7 @@ namespace gdpp::ui {
         void onLoadReplayPressed(cocos2d::CCObject* sender);
         void onExportReplayPressed(cocos2d::CCObject* sender);
         void onEditClicksPressed(cocos2d::CCObject* sender);
+        void onRecordBotPressed(cocos2d::CCObject* sender);
         void onWatchBotPressed(cocos2d::CCObject* sender);
         void onPlayPPPressed(cocos2d::CCObject* sender);
 
@@ -67,6 +70,7 @@ namespace gdpp::ui {
         ProfileCallback m_onProfileUpdated;
         ActionCallback m_onPlayPP;
         WatchBotCallback m_onWatchBot;
+        ActionCallback m_onRecordBot;
         std::shared_ptr<std::atomic<bool>> m_cancelFlag;
         uint64_t m_pendingTaskId = 0;
     };

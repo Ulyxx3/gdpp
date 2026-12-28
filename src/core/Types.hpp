@@ -13,7 +13,8 @@ namespace gdpp::core {
     enum class SessionMode : uint8_t {
         None,
         SafeNoclipPP,
-        Autoplay
+        Autoplay,
+        RecordBot
     };
 
     /// @brief Converts GD 2.208+ `m_gameState.m_currentProgress` (480 half-ticks/s) to 240 TPS ticks.
@@ -162,6 +163,7 @@ namespace gdpp::core {
         bool active = false;
         bool completed = false;
         bool autoplayHolding = false;
+        uint32_t recordedInputCount = 0;
         float currentPP = 0.f;
         float earnedBasePP = 0.f;
         float maxPossiblePP = 0.f;

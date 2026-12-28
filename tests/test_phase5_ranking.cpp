@@ -205,6 +205,59 @@ GDPP_TEST(AutoplayEnforcesSafeModeAndZeroRankedPP) {
     EXPECT_TRUE(mgr.isSafeModeEnforced());
 }
 
+GDPP_TEST(RecordBotCheckpointRollbackAndPlaybackSeek) {
+    SessionManager mgr;
+    mgr.armForRecordBot(58225929, 1, "Leyak", 10);
+    EXPECT_TRUE(mgr.isArmedForLevel(58225929));
+
+    mgr.beginSession(58225929, 1);
+    EXPECT_TRUE(mgr.isRecordingBot());
+    EXPECT_TRUE(mgr.isSafeModeEnforced());
+    EXPECT_FALSE(mgr.state().isRated);
+    EXPECT_FALSE(mgr.state().integrity.isRanked);
+
+    // Record P1 press at 10, release at 30, press at 50 (still held at checkpoint 60), plus post-checkpoint click at 80
+    mgr.recordBotInput(10, true, false);
+    mgr.recordBotInput(30, false, false);
+    mgr.recordBotInput(50, true, false);
+    mgr.recordBotInput(80, false, false);
+    EXPECT_EQ(mgr.state().recordedInputCount, 4u);
+
+    // Rollback to checkpoint at frame 60: drops tick 80, inserts release for held P1 at frame 60
+    mgr.rollbackRecordedInputsAfter(60);
+    auto saved = mgr.recordedInputs();
+    EXPECT_EQ(saved.size(), 4u);
+    EXPECT_EQ(saved[0].tick, 10u);
+    EXPECT_TRUE(saved[0].isPress);
+    EXPECT_EQ(saved[1].tick, 30u);
+    EXPECT_FALSE(saved[1].isPress);
+    EXPECT_EQ(saved[2].tick, 50u);
+    EXPECT_TRUE(saved[2].isPress);
+    EXPECT_EQ(saved[3].tick, 60u);
+    EXPECT_FALSE(saved[3].isPress);
+
+    auto done = mgr.completeRun();
+    EXPECT_NEAR(done.rankedPP(), 0.f, 1e-5);
+
+    // Switch to Autoplay with the recorded inputs and verify seek + hold restoration
+    mgr.armForAutoplay(58225929, 1, "Leyak", saved);
+    mgr.beginSession(58225929, 1);
+    EXPECT_TRUE(mgr.isAutoplay());
+    EXPECT_TRUE(mgr.isAutoplayButtonDownAt(55, false));
+    EXPECT_FALSE(mgr.isAutoplayButtonDownAt(60, false));
+    EXPECT_EQ(mgr.autoplayMaxFrame(), 60u);
+
+    mgr.seekAutoplay(45);
+    auto next = mgr.pollAutoplayInputs(100);
+    EXPECT_EQ(next.size(), 1u);
+    EXPECT_EQ(next[0].tick, 50u);
+    EXPECT_TRUE(next[0].isPress);
+    auto rel = mgr.pollAutoplayInputs(120);
+    EXPECT_EQ(rel.size(), 1u);
+    EXPECT_EQ(rel[0].tick, 60u);
+    EXPECT_FALSE(rel[0].isPress);
+}
+
 GDPP_TEST(RankingMathEdgeCasesNoNaN) {
     EXPECT_NEAR(computeWeightedTotalPP({}), 0.f, 1e-5);
 

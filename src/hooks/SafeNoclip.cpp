@@ -1,16 +1,30 @@
 #include "bridge/EclipseBridge.hpp"
+#include "core/LevelData.hpp"
 #include "core/SessionManager.hpp"
+#include "core/StrainEngine.hpp"
+#include "core/WindowAnalyzer.hpp"
+#include "hooks/BotPracticeFix.hpp"
+#include "net/SupabaseClient.hpp"
+#include "ui/MainThreadDispatch.hpp"
 #include "ui/PPHudLayer.hpp"
 #include "ui/RunResultsPopup.hpp"
 
+#include <Geode/binding/CheckpointObject.hpp>
 #include <Geode/binding/EndLevelLayer.hpp>
+#include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/GameStatsManager.hpp>
+#include <Geode/loader/Loader.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GJGameLevel.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <memory>
+#include <thread>
+#include <unordered_map>
 
 using namespace geode::prelude;
 
@@ -18,6 +32,21 @@ namespace {
 
     constexpr int32_t GDPP_EARLY_HOOK_PRIORITY = -0x400000;
     constexpr float TINT_FADE_DURATION = 0.35f;
+
+    struct RecordedAnalyzeResult {
+        bool ok = false;
+        std::string levelName;
+        gdpp::core::LevelDifficultyProfile profile;
+    };
+
+    std::string decompressLevelString(std::string const& rawLevelString) {
+        if (rawLevelString.rfind("kS", 0) == 0 ||
+            rawLevelString.rfind("kA", 0) == 0 ||
+            rawLevelString.find(';') != std::string::npos) {
+            return rawLevelString;
+        }
+        return cocos2d::ZipUtils::decompressString(rawLevelString, true, 0);
+    }
 
     gdpp::core::RunIntegrityStatus evaluateIntegrity(PlayLayer* pl) {
         gdpp::core::RunIntegrityStatus status;
@@ -56,17 +85,159 @@ namespace {
         return std::clamp(percent, 0.0, 100.0);
     }
 
+    int32_t g_startPosOffset = 0;
+
 } // namespace
+
+class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
+    void simulateAutoplayClick(PlayerButton button, bool down, bool player2) {
+        if (!m_player1 || !m_player2 || !m_levelSettings) {
+            return;
+        }
+        auto performButton = down ? &PlayerObject::pushButton : &PlayerObject::releaseButton;
+        bool swapControls = GameManager::sharedState()
+            ? GameManager::sharedState()->getGameVariable("0010")
+            : false;
+        if (swapControls) {
+            player2 = !player2;
+        }
+
+        if (m_levelSettings->m_twoPlayerMode) {
+            PlayerObject* target = player2 ? m_player2 : m_player1;
+            (target->*performButton)(button);
+        } else {
+            (m_player1->*performButton)(button);
+            if (m_gameState.m_isDualMode) {
+                (m_player2->*performButton)(button);
+            }
+        }
+
+        if (m_effectManager) {
+            m_effectManager->playerButton(down, !player2);
+        }
+
+        if (down) {
+            m_clicks++;
+            if (button == PlayerButton::Jump) {
+                m_jumping = true;
+            }
+        }
+    }
+
+    void restoreHeldButtons(uint32_t frame) {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isAutoplay()) {
+            return;
+        }
+        if (session.isAutoplayButtonDownAt(frame, false)) {
+            this->simulateAutoplayClick(PlayerButton::Jump, true, false);
+        }
+        if ((m_gameState.m_isDualMode || (m_levelSettings && m_levelSettings->m_twoPlayerMode)) &&
+            session.isAutoplayButtonDownAt(frame, true)) {
+            this->simulateAutoplayClick(PlayerButton::Jump, true, true);
+        }
+    }
+
+    void processAutoplay() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isAutoplay()) {
+            return;
+        }
+        auto* pl = typeinfo_cast<PlayLayer*>(this);
+        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
+            return;
+        }
+        const uint32_t frame = static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset))
+            + gdpp::core::halfTicksToTicks(m_gameState.m_currentProgress);
+        auto due = session.pollAutoplayInputs(frame * 2u);
+        for (auto const& inp : due) {
+            this->simulateAutoplayClick(PlayerButton::Jump, inp.isPress, inp.isPlayer2);
+        }
+    }
+
+    void tickGDPP() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isActive()) {
+            return;
+        }
+
+        auto* pl = typeinfo_cast<PlayLayer*>(this);
+        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
+            return;
+        }
+
+        if (!session.isAutoplay() && !session.isRecordingBot() &&
+            Mod::get()->getSettingValue<bool>("enforce-anticheat") &&
+            pl->m_isPracticeMode && session.state().integrity.isRanked) {
+            session.markUnranked("Practice mode active");
+        }
+
+        float px = m_player1 ? m_player1->getPositionX() : 0.f;
+        if (m_gameState.m_isDualMode && m_player2) {
+            px = std::max(px, m_player2->getPositionX());
+        }
+        float progressPct = static_cast<float>(computeActualProgress(this));
+        session.onPhysicsTick(px, progressPct, m_gameState.m_currentProgress);
+    }
+
+    void handleButton(bool down, int button, bool player1) {
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isAutoplay()) {
+            return;
+        }
+
+        GJBaseGameLayer::handleButton(down, button, player1);
+
+        if (session.isRecordingBot() && button == 1) {
+            const uint32_t frame = static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset))
+                + gdpp::core::halfTicksToTicks(m_gameState.m_currentProgress);
+            session.recordBotInput(frame, down, !player1);
+        }
+    }
+
+    // Match eclipse_ulyx Bot: poll autoplay strictly inside processQueuedButtons (never twice!).
+    void processQueuedButtons(float dt, bool clearInputQueue) {
+        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
+        this->processAutoplay();
+#ifdef GEODE_IS_MACOS
+        this->tickGDPP();
+#endif
+    }
+
+#ifndef GEODE_IS_MACOS
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        this->tickGDPP();
+    }
+#endif
+};
 
 class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
     struct Fields {
         std::uint32_t m_frozenJumps = 0;
         std::uint32_t m_frozenAttempts = 0;
         bool m_originalTestMode = false;
+        bool m_savedCbfToggle = false;
+        bool m_touchedCbfMod = false;
+        bool m_originalCbs = false;
+        bool m_touchedCbs = false;
         cocos2d::CCLayerColor* m_noclipTint = nullptr;
         gdpp::ui::PPHudLayer* m_hud = nullptr;
         float m_tintTimer = 0.f;
         bool m_tintActive = false;
+        std::unordered_map<CheckpointObject*, gdpp::hooks::BotCheckpointData> m_botCheckpoints;
+        std::shared_ptr<std::atomic<bool>> m_analyzeCancel;
+        uint64_t m_pendingAnalyzeId = 0;
+
+        ~Fields() {
+            if (m_analyzeCancel) {
+                m_analyzeCancel->store(true, std::memory_order_relaxed);
+            }
+            if (m_pendingAnalyzeId != 0) {
+                gdpp::ui::MainThreadRegistry<RecordedAnalyzeResult>::get().cancelTask(m_pendingAnalyzeId);
+                m_pendingAnalyzeId = 0;
+            }
+        }
     };
 
     static void onModify(auto& self) {
@@ -74,7 +245,138 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         (void) self.setHookPriority("PlayLayer::destroyPlayer", GDPP_EARLY_HOOK_PRIORITY);
     }
 
+    void enforceBotTimingDeterminism() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isAutoplay() && !session.isRecordingBot()) {
+            return;
+        }
+        if (!m_fields->m_touchedCbs) {
+            m_fields->m_originalCbs = this->m_clickBetweenSteps;
+            m_fields->m_touchedCbs = true;
+        }
+        this->m_clickBetweenSteps = false;
+
+        if (!m_fields->m_touchedCbfMod) {
+            if (auto* cbfMod = Loader::get()->getLoadedMod("syzzi.click_between_frames")) {
+                m_fields->m_savedCbfToggle = cbfMod->getSettingValue<bool>("soft-toggle");
+                cbfMod->setSettingValue<bool>("soft-toggle", true);
+                m_fields->m_touchedCbfMod = true;
+            }
+        }
+    }
+
+    void restoreBotTimingSettings() {
+        if (m_fields->m_touchedCbs) {
+            this->m_clickBetweenSteps = m_fields->m_originalCbs;
+            m_fields->m_touchedCbs = false;
+        }
+        if (m_fields->m_touchedCbfMod) {
+            if (auto* cbfMod = Loader::get()->getLoadedMod("syzzi.click_between_frames")) {
+                cbfMod->setSettingValue<bool>("soft-toggle", m_fields->m_savedCbfToggle);
+            }
+            m_fields->m_touchedCbfMod = false;
+        }
+    }
+
+    int32_t calculateStartPosOffset() {
+        if (!m_startPosObject || (m_level && m_level->isPlatformer())) {
+            return 0;
+        }
+        float time = this->timeForPos(m_startPosObject->getPosition(), 0, 0, false, 0);
+        if (time <= 0.f || !std::isfinite(time)) {
+            return 0;
+        }
+        int32_t offset = static_cast<int32_t>(std::round(static_cast<double>(time) * gdpp::core::PHYSICS_TPS));
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isAutoplay() && session.autoplayMaxFrame() > 0 &&
+            static_cast<uint32_t>(offset) > session.autoplayMaxFrame()) {
+            return 0;
+        }
+        return std::max<int32_t>(0, offset);
+    }
+
+    void analyzeRecordedReplayAsync(std::vector<gdpp::core::TickInput> recorded) {
+        if (!m_level || recorded.empty()) {
+            return;
+        }
+        std::string decompressed = decompressLevelString(m_level->m_levelString);
+        if (decompressed.empty()) {
+            return;
+        }
+        if (!m_fields->m_analyzeCancel) {
+            m_fields->m_analyzeCancel = std::make_shared<std::atomic<bool>>(false);
+        }
+        if (m_fields->m_pendingAnalyzeId != 0) {
+            gdpp::ui::MainThreadRegistry<RecordedAnalyzeResult>::get().cancelTask(m_fields->m_pendingAnalyzeId);
+        }
+
+        const int32_t levelId = m_level->m_levelID.value();
+        const int32_t levelVersion = m_level->m_levelVersion;
+        const int32_t starsCount = m_level->m_stars.value();
+        std::string levelName = m_level->m_levelName;
+        auto cancelFlag = m_fields->m_analyzeCancel;
+
+        const uint64_t reqId = gdpp::ui::MainThreadRegistry<RecordedAnalyzeResult>::get().registerTask(
+            [](RecordedAnalyzeResult res) mutable {
+                if (!res.ok) return;
+                gdpp::core::SessionManager::get().cacheProfile(res.profile);
+                if (gdpp::net::SupabaseClient::isConfigured() && res.profile.levelId > 0) {
+                    gdpp::net::SupabaseClient::uploadLevelProfile(res.profile, res.levelName);
+                }
+            }
+        );
+        m_fields->m_pendingAnalyzeId = reqId;
+
+        std::thread([reqId, cancelFlag, decompressed = std::move(decompressed),
+                     recorded = std::move(recorded), levelId, levelVersion,
+                     starsCount, levelName = std::move(levelName)]() mutable {
+            gdpp::core::LevelData levelData;
+            if (!levelData.parseDecompressed(decompressed).ok) {
+                return;
+            }
+            gdpp::core::WindowAnalyzer analyzer;
+            auto winRes = analyzer.analyze(levelData, recorded, nullptr, cancelFlag.get());
+            if (winRes.cancelled || cancelFlag->load(std::memory_order_relaxed)) {
+                return;
+            }
+            if (!winRes.baselineSurvived) {
+                float splitX = 0.f;
+                size_t exactCount = 0;
+                for (auto const& a : winRes.actions) {
+                    if (a.xPos > 0.f) {
+                        splitX = std::max(splitX, a.xPos);
+                        ++exactCount;
+                    }
+                }
+                auto fb = analyzer.analyzeEditedInputsFallback(levelData, recorded, exactCount > 0 ? splitX : 0.f);
+                if (!fb.actions.empty()) {
+                    winRes = (exactCount > 0)
+                        ? gdpp::core::WindowAnalyzer::mergeHybridAnalysis(std::move(winRes), std::move(fb), splitX)
+                        : std::move(fb);
+                }
+            }
+
+            gdpp::core::StrainEngine strain;
+            gdpp::core::StrainProfileMeta meta{
+                .levelId = levelId,
+                .levelVersion = levelVersion,
+                .starsCount = starsCount,
+                .levelLengthX = levelData.levelEndX,
+                .usedMacroFallback = true,
+                .inhumanFlag = false,
+                .solverConfidence = "macro",
+                .sourceInputs = std::move(recorded)
+            };
+            RecordedAnalyzeResult out;
+            out.ok = true;
+            out.levelName = std::move(levelName);
+            out.profile = strain.computeProfile(std::move(winRes.actions), meta);
+            gdpp::ui::MainThreadRegistry<RecordedAnalyzeResult>::get().dispatch(reqId, cancelFlag, std::move(out));
+        }).detach();
+    }
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        g_startPosOffset = 0;
         auto* gsm = GameStatsManager::sharedState();
         if (gsm) {
             m_fields->m_frozenJumps = gsm->getStat("1");
@@ -103,7 +405,15 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         session.beginSession(levelId, level->m_levelVersion, std::nullopt, level->m_stars.value());
         session.resetAttempt(evaluateIntegrity(this));
 
-        if (Mod::get()->getSettingValue<bool>("noclip-tint") && m_uiLayer) {
+        if (session.isAutoplay() || session.isRecordingBot()) {
+            this->enforceBotTimingDeterminism();
+            if (session.isRecordingBot() && !this->m_isPracticeMode) {
+                this->togglePracticeMode(true);
+            }
+        }
+
+        if (!session.isAutoplay() && !session.isRecordingBot() &&
+            Mod::get()->getSettingValue<bool>("noclip-tint") && m_uiLayer) {
             auto* tint = cocos2d::CCLayerColor::create(cocos2d::ccColor4B{255, 40, 40, 0});
             tint->setZOrder(950);
             tint->setID("gdpp-noclip-tint"_spr);
@@ -126,7 +436,8 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             m_fields->m_hud = hud;
         }
 
-        log::info("GD-PP Safe-Noclip active for level {} (v{})", levelId, level->m_levelVersion);
+        log::info("GD-PP session active (mode={}) for level {} (v{})",
+            static_cast<int>(session.state().mode), levelId, level->m_levelVersion);
         return true;
     }
 
@@ -140,16 +451,15 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             return PlayLayer::destroyPlayer(player, object);
         }
 
-        // Enforce strict Safe Mode on every collision in both PP Mode and Autoplay.
+        // Enforce strict Safe Mode on every collision in PP Mode, Autoplay, and RecordBot.
         this->m_isTestMode = true;
         if (auto* gsm = GameStatsManager::sharedState()) {
             gsm->setStat("1", m_fields->m_frozenJumps);
             gsm->setStat("2", m_fields->m_frozenAttempts);
         }
 
-        // During Autoplay ("Watch Bot"), let GD handle the real death so the player can
-        // visually verify whether the scanned/edited replay genuinely clears the level.
-        if (session.isAutoplay()) {
+        // In Autoplay and RecordBot, let GD handle the real death so checkpoints & bot verification work accurately.
+        if (session.isAutoplay() || session.isRecordingBot()) {
             return PlayLayer::destroyPlayer(player, object);
         }
 
@@ -205,6 +515,11 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             m_level->m_attempts = m_level->m_attempts - 1;
         }
 
+        const bool zeroCheckpoints = m_checkpointArray && m_checkpointArray->count() == 0;
+        if (session.isActive() && zeroCheckpoints) {
+            m_fields->m_botCheckpoints.clear();
+        }
+
         PlayLayer::resetLevel();
 
         if (!session.isActive()) {
@@ -223,10 +538,123 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             m_fields->m_noclipTint->setOpacity(0);
         }
 
-        session.resetAttempt(evaluateIntegrity(this));
+        if (session.isAutoplay() || session.isRecordingBot()) {
+            this->enforceBotTimingDeterminism();
+            if (zeroCheckpoints) {
+                g_startPosOffset = this->calculateStartPosOffset();
+                if (session.isRecordingBot()) {
+                    session.rollbackRecordedInputsAfter(static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset)));
+                } else {
+                    session.seekAutoplay(static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset)));
+                    static_cast<GDPPSafeNoclipBGL*>(static_cast<GJBaseGameLayer*>(this))
+                        ->restoreHeldButtons(static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset)));
+                }
+            }
+        } else {
+            session.resetAttempt(evaluateIntegrity(this));
+        }
+
         if (m_fields->m_hud) {
             m_fields->m_hud->resetDisplay();
         }
+    }
+
+    void resetLevelFromStart() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isActive()) {
+            m_fields->m_botCheckpoints.clear();
+        }
+
+        PlayLayer::resetLevelFromStart();
+
+        if (!session.isActive()) {
+            return;
+        }
+
+        this->m_isTestMode = true;
+        if (session.isAutoplay() || session.isRecordingBot()) {
+            this->enforceBotTimingDeterminism();
+            g_startPosOffset = this->calculateStartPosOffset();
+            if (session.isRecordingBot()) {
+                session.clearRecordedInputs();
+            } else {
+                session.seekAutoplay(static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset)));
+                static_cast<GDPPSafeNoclipBGL*>(static_cast<GJBaseGameLayer*>(this))
+                    ->restoreHeldButtons(static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset)));
+            }
+        } else {
+            session.resetAttempt(evaluateIntegrity(this));
+        }
+        if (m_fields->m_hud) {
+            m_fields->m_hud->resetDisplay();
+        }
+    }
+
+    CheckpointObject* createCheckpoint() {
+        auto* cp = PlayLayer::createCheckpoint();
+        auto& session = gdpp::core::SessionManager::get();
+        if (cp && (session.isRecordingBot() || session.isAutoplay()) && m_gameState.m_currentProgress > 0) {
+            m_fields->m_botCheckpoints[cp] = gdpp::hooks::BotCheckpointData(
+                m_player1,
+                m_gameState.m_isDualMode ? m_player2 : nullptr,
+                this
+            );
+        }
+        return cp;
+    }
+
+    void loadFromCheckpoint(CheckpointObject* checkpoint) {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!checkpoint || (!session.isRecordingBot() && !session.isAutoplay())) {
+            PlayLayer::loadFromCheckpoint(checkpoint);
+            return;
+        }
+
+        const uint32_t cpFrame = static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset))
+            + gdpp::core::halfTicksToTicks(checkpoint->m_gameState.m_currentProgress);
+
+        if (session.isRecordingBot()) {
+            session.rollbackRecordedInputsAfter(cpFrame);
+        }
+
+        PlayLayer::loadFromCheckpoint(checkpoint);
+
+        auto it = m_fields->m_botCheckpoints.find(checkpoint);
+        if (it != m_fields->m_botCheckpoints.end()) {
+            it->second.apply(m_player1, m_gameState.m_isDualMode ? m_player2 : nullptr, this);
+        }
+
+        if (session.isAutoplay()) {
+            session.seekAutoplay(cpFrame + 1u);
+            static_cast<GDPPSafeNoclipBGL*>(static_cast<GJBaseGameLayer*>(this))->restoreHeldButtons(cpFrame);
+        }
+    }
+
+    void removeCheckpoint(bool first) {
+        CheckpointObject* cp = nullptr;
+        if (m_checkpointArray && m_checkpointArray->count() > 0) {
+            cp = static_cast<CheckpointObject*>(
+                first ? m_checkpointArray->objectAtIndex(0) : m_checkpointArray->lastObject()
+            );
+        }
+        if (cp) {
+            m_fields->m_botCheckpoints.erase(cp);
+        }
+        PlayLayer::removeCheckpoint(first);
+    }
+
+    void pauseGame(bool unfocused) {
+        PlayLayer::pauseGame(unfocused);
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isRecordingBot()) {
+            return;
+        }
+        bool swapControls = GameManager::sharedState()
+            ? GameManager::sharedState()->getGameVariable("0010")
+            : false;
+        const uint32_t frame = static_cast<uint32_t>(std::max<int32_t>(0, g_startPosOffset))
+            + gdpp::core::halfTicksToTicks(m_gameState.m_currentProgress) + 1u;
+        session.recordBotInput(frame, false, swapControls);
     }
 
     void levelComplete() {
@@ -237,6 +665,13 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
 
         // Strict Safe Mode: keep m_isTestMode true so GD awards zero stars/orbs/submissions.
         this->m_isTestMode = true;
+        const bool wasRecordBot = session.isRecordingBot();
+        std::vector<gdpp::core::TickInput> recorded;
+        if (wasRecordBot) {
+            recorded = session.recordedInputs();
+            this->analyzeRecordedReplayAsync(recorded);
+        }
+
         auto snapshot = session.completeRun();
         auto profileSnapshot = session.activeProfile();
         std::string levelName = session.levelName();
@@ -255,20 +690,35 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         }
 
         WeakRef<GDPPSafeNoclipPlayLayer> selfRef = this;
+        const int32_t levelId = m_level ? m_level->m_levelID.value() : snapshot.levelId;
+        const int32_t levelVersion = m_level ? m_level->m_levelVersion : snapshot.levelVersion;
+
         auto* popup = gdpp::ui::RunResultsPopup::create(
             std::move(snapshot),
             std::move(profileSnapshot),
-            std::move(levelName),
+            levelName,
             [selfRef]() {
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->resetLevelFromStart();
                 }
             },
             [selfRef]() {
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->onQuit();
                 }
-            }
+            },
+            wasRecordBot ? gdpp::ui::RunResultsPopup::ActionCallback([selfRef, levelId, levelVersion, levelName, recorded]() mutable {
+                auto self = selfRef.lock();
+                if (!self || !self->getParent()) return;
+                if (self->m_isPracticeMode) {
+                    self->togglePracticeMode(false);
+                }
+                auto& sess = gdpp::core::SessionManager::get();
+                sess.armForAutoplay(levelId, levelVersion, levelName, std::move(recorded));
+                sess.beginSession(levelId, levelVersion);
+                self->enforceBotTimingDeterminism();
+                self->resetLevelFromStart();
+            }) : nullptr
         );
         popup->show();
     }
@@ -276,111 +726,15 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
     void onQuit() {
         auto& session = gdpp::core::SessionManager::get();
         if (session.isActive()) {
+            this->restoreBotTimingSettings();
+            m_fields->m_botCheckpoints.clear();
             this->m_isTestMode = m_fields->m_originalTestMode;
             gdpp::bridge::EclipseBridge::endPPRunSync();
             session.endSession();
         }
+        g_startPosOffset = 0;
         PlayLayer::onQuit();
     }
-};
-
-class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
-    void simulateAutoplayClick(PlayerButton button, bool down, bool player2) {
-        if (!m_player1 || !m_player2 || !m_levelSettings) {
-            return;
-        }
-        auto performButton = down ? &PlayerObject::pushButton : &PlayerObject::releaseButton;
-        bool swapControls = GameManager::sharedState()
-            ? GameManager::sharedState()->getGameVariable("0010")
-            : false;
-        if (swapControls) {
-            player2 = !player2;
-        }
-
-        if (m_levelSettings->m_twoPlayerMode) {
-            PlayerObject* target = player2 ? m_player2 : m_player1;
-            (target->*performButton)(button);
-        } else {
-            (m_player1->*performButton)(button);
-            if (m_gameState.m_isDualMode) {
-                (m_player2->*performButton)(button);
-            }
-        }
-
-        if (m_effectManager) {
-            m_effectManager->playerButton(down, !player2);
-        }
-
-        if (down) {
-            m_clicks++;
-            if (button == PlayerButton::Jump) {
-                m_jumping = true;
-            }
-        }
-    }
-
-    void processAutoplay() {
-        auto& session = gdpp::core::SessionManager::get();
-        if (!session.isAutoplay()) {
-            return;
-        }
-        auto* pl = typeinfo_cast<PlayLayer*>(this);
-        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
-            return;
-        }
-        auto due = session.pollAutoplayInputs(m_gameState.m_currentProgress);
-        for (auto const& inp : due) {
-            this->simulateAutoplayClick(PlayerButton::Jump, inp.isPress, inp.isPlayer2);
-        }
-    }
-
-    void tickGDPP() {
-        auto& session = gdpp::core::SessionManager::get();
-        if (!session.isActive()) {
-            return;
-        }
-
-        auto* pl = typeinfo_cast<PlayLayer*>(this);
-        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
-            return;
-        }
-
-        if (!session.isAutoplay() &&
-            Mod::get()->getSettingValue<bool>("enforce-anticheat") &&
-            pl->m_isPracticeMode && session.state().integrity.isRanked) {
-            session.markUnranked("Practice mode active");
-        }
-
-        float px = m_player1 ? m_player1->getPositionX() : 0.f;
-        if (m_gameState.m_isDualMode && m_player2) {
-            px = std::max(px, m_player2->getPositionX());
-        }
-        float progressPct = static_cast<float>(computeActualProgress(this));
-        session.onPhysicsTick(px, progressPct, m_gameState.m_currentProgress);
-    }
-
-    void handleButton(bool down, int button, bool player1) {
-        if (gdpp::core::SessionManager::get().isAutoplay()) {
-            return;
-        }
-        GJBaseGameLayer::handleButton(down, button, player1);
-    }
-
-    void processQueuedButtons(float dt, bool clearInputQueue) {
-        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
-        this->processAutoplay();
-#ifdef GEODE_IS_MACOS
-        this->tickGDPP();
-#endif
-    }
-
-#ifndef GEODE_IS_MACOS
-    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-        this->processAutoplay();
-        this->tickGDPP();
-    }
-#endif
 };
 
 class $modify(GDPPSafeNoclipLevel, GJGameLevel) {

@@ -80,7 +80,8 @@ namespace gdpp::ui {
         ActionCallback onRescan,
         ProfileCallback onProfileUpdated,
         ActionCallback onPlayPP,
-        WatchBotCallback onWatchBot
+        WatchBotCallback onWatchBot,
+        ActionCallback onRecordBot
     ) {
         auto* ret = new LevelAnalysisPopup();
         if (ret && ret->init(
@@ -89,7 +90,8 @@ namespace gdpp::ui {
                 std::move(onRescan),
                 std::move(onProfileUpdated),
                 std::move(onPlayPP),
-                std::move(onWatchBot))) {
+                std::move(onWatchBot),
+                std::move(onRecordBot))) {
             ret->autorelease();
             return ret;
         }
@@ -103,7 +105,8 @@ namespace gdpp::ui {
         ActionCallback onRescan,
         ProfileCallback onProfileUpdated,
         ActionCallback onPlayPP,
-        WatchBotCallback onWatchBot
+        WatchBotCallback onWatchBot,
+        ActionCallback onRecordBot
     ) {
         if (!Popup::init(418.f, 288.f)) {
             return false;
@@ -115,6 +118,7 @@ namespace gdpp::ui {
         m_onProfileUpdated = std::move(onProfileUpdated);
         m_onPlayPP = std::move(onPlayPP);
         m_onWatchBot = std::move(onWatchBot);
+        m_onRecordBot = std::move(onRecordBot);
         m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
         std::string title = level ? fmt::format("GD-PP Analysis: {}", level->m_levelName) : "GD-PP Level Analysis";
@@ -195,13 +199,16 @@ namespace gdpp::ui {
                 ->setAxisAlignment(AxisAlignment::Center)
         );
 
-        auto* botSpr = ButtonSprite::create("Watch Bot", 96, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.40f);
+        auto* recSpr = ButtonSprite::create("Record Bot", 92, true, "bigFont.fnt", "GJ_button_06.png", 22.f, 0.36f);
+        row2->addChild(CCMenuItemSpriteExtra::create(recSpr, this, menu_selector(LevelAnalysisPopup::onRecordBotPressed)));
+
+        auto* botSpr = ButtonSprite::create("Watch Bot", 92, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.38f);
         row2->addChild(CCMenuItemSpriteExtra::create(botSpr, this, menu_selector(LevelAnalysisPopup::onWatchBotPressed)));
 
         const bool isRated = level && level->m_stars.value() > 0;
         auto* playSpr = ButtonSprite::create(
-            isRated ? "Play PP" : "Practice", 96, true, "bigFont.fnt",
-            isRated ? "GJ_button_01.png" : "GJ_button_04.png", 22.f, 0.40f
+            isRated ? "Play PP" : "Practice", 92, true, "bigFont.fnt",
+            isRated ? "GJ_button_01.png" : "GJ_button_04.png", 22.f, 0.38f
         );
         row2->addChild(CCMenuItemSpriteExtra::create(playSpr, this, menu_selector(LevelAnalysisPopup::onPlayPPPressed)));
 
@@ -618,13 +625,44 @@ namespace gdpp::ui {
         }
     }
 
+    void LevelAnalysisPopup::onRecordBotPressed(CCObject* sender) {
+        auto cb = m_onRecordBot;
+        this->onClose(sender);
+        if (cb) {
+            cb();
+        }
+    }
+
     void LevelAnalysisPopup::onWatchBotPressed(CCObject* sender) {
         if (!m_profile.has_value() || m_profile->scannedInputs.empty()) {
             FLAlertLayer::create(
                 "Watch Bot",
-                "No scanned click inputs are cached yet.\n\nClick <cy>Rescan</c> or <cj>Load Replay</c> first.",
+                "No click inputs are cached yet.\n\nUse <cr>Record Bot</c> (Practice) or <cj>Load Replay</c> (.gdr2) for a 100% completion bot!",
                 "OK"
             )->show();
+            return;
+        }
+        if (m_profile->solverConfidence == "estimated") {
+            auto recCb = m_onRecordBot;
+            auto watchCb = m_onWatchBot;
+            auto inputs = m_profile->scannedInputs;
+            WeakRef<LevelAnalysisPopup> selfRef = this;
+            geode::createQuickPopup(
+                "Estimated Scan",
+                "Triggers blocked the offline solver — these clicks are geometric estimates and won't finish the level.\n\nUse <cr>Record Bot</c> (Practice) or <cj>Load Replay</c> (.gdr2) for a 100% completion bot!",
+                "Record Bot",
+                "Watch Anyway",
+                [selfRef, recCb, watchCb, inputs = std::move(inputs)](auto, bool btn2) mutable {
+                    if (auto self = selfRef.lock(); self && self->getParent()) {
+                        self->onClose(nullptr);
+                    }
+                    if (!btn2) {
+                        if (recCb) recCb();
+                    } else {
+                        if (watchCb) watchCb(std::move(inputs));
+                    }
+                }
+            );
             return;
         }
         auto cb = m_onWatchBot;

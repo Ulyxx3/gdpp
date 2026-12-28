@@ -256,7 +256,7 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         if (inputs.empty()) {
             FLAlertLayer::create(
                 "Watch Bot",
-                "No scanned click inputs are available yet. Click <cy>Scan</c> or <cj>Load Replay</c> first.",
+                "No scanned click inputs are available yet. Click <cy>Scan</c>, <cr>Record Bot</c>, or <cj>Load Replay</c> first.",
                 "OK"
             )->show();
             return;
@@ -266,6 +266,19 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             m_level->m_levelVersion,
             m_level->m_levelName,
             std::move(inputs)
+        );
+        this->onPlay(nullptr);
+    }
+
+    void onGDPPRecordBot() {
+        if (!m_level) {
+            return;
+        }
+        gdpp::core::SessionManager::get().armForRecordBot(
+            m_level->m_levelID.value(),
+            m_level->m_levelVersion,
+            m_level->m_levelName,
+            m_level->m_stars.value()
         );
         this->onPlay(nullptr);
     }
@@ -300,6 +313,11 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             [selfRef](std::vector<gdpp::core::TickInput> inputs) {
                 if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->onGDPPWatchBot(std::move(inputs));
+                }
+            },
+            [selfRef]() {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
+                    self->onGDPPRecordBot();
                 }
             }
         );

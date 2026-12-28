@@ -31,6 +31,14 @@ namespace gdpp::core {
             std::vector<TickInput> replayInputs
         );
 
+        /// @brief Arms Practice-Fix Bot Recorder mode with Safe Mode enforced and 0 PP.
+        void armForRecordBot(
+            int32_t levelId,
+            int32_t levelVersion,
+            std::string levelName,
+            int32_t starsCount = 0
+        );
+
         /// @brief Clears any armed request without affecting an active session.
         void disarm();
 
@@ -83,8 +91,35 @@ namespace gdpp::core {
         /// @brief Returns all pending autoplay inputs up to `rawHalfTickProgress` (480 half-ticks/s).
         [[nodiscard]] std::vector<TickInput> pollAutoplayInputs(uint32_t rawHalfTickProgress);
 
+        /// @brief Seeks autoplay cursor to the first input at or after `frame` (240 TPS).
+        void seekAutoplay(uint32_t frame);
+
+        /// @brief Returns whether `isPlayer2`'s button was held at `frame` in the autoplay replay.
+        [[nodiscard]] bool isAutoplayButtonDownAt(uint32_t frame, bool isPlayer2) const noexcept;
+
+        /// @brief Returns the highest tick in the active autoplay replay.
+        [[nodiscard]] uint32_t autoplayMaxFrame() const noexcept;
+
+        /// @brief Returns the sanitized autoplay input list.
+        [[nodiscard]] std::vector<TickInput> const& autoplayInputs() const noexcept {
+            return m_autoplayInputs;
+        }
+
+        /// @brief Records a single button transition during `SessionMode::RecordBot`.
+        void recordBotInput(uint32_t tick, bool isPress, bool isPlayer2);
+
+        /// @brief Rolls back recorded inputs after `checkpointTick` and releases held buttons.
+        void rollbackRecordedInputsAfter(uint32_t checkpointTick);
+
+        /// @brief Clears all recorded bot inputs.
+        void clearRecordedInputs();
+
+        /// @brief Returns a sanitized copy of the recorded bot inputs.
+        [[nodiscard]] std::vector<TickInput> recordedInputs() const;
+
         [[nodiscard]] bool isActive() const noexcept { return m_state.active; }
         [[nodiscard]] bool isAutoplay() const noexcept { return m_state.active && m_state.mode == SessionMode::Autoplay; }
+        [[nodiscard]] bool isRecordingBot() const noexcept { return m_state.active && m_state.mode == SessionMode::RecordBot; }
         [[nodiscard]] bool isSafeModeEnforced() const noexcept { return m_state.active; }
         [[nodiscard]] const LivePPRunState& state() const noexcept { return m_state; }
         [[nodiscard]] const std::string& levelName() const noexcept { return m_levelName; }
@@ -108,6 +143,7 @@ namespace gdpp::core {
         std::vector<TickInput> m_armedAutoplayInputs;
         std::vector<TickInput> m_autoplayInputs;
         size_t m_autoplayCursor = 0;
+        std::vector<TickInput> m_recordedInputs;
 
         bool m_wouldDieTick = false;
         bool m_deadLastTick = false;

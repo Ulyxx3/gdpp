@@ -20,7 +20,8 @@ namespace gdpp::ui {
             std::optional<gdpp::core::LevelDifficultyProfile> profile,
             std::string levelName,
             ActionCallback onRetry,
-            ActionCallback onExitLevel
+            ActionCallback onExitLevel,
+            ActionCallback onWatchRecorded = nullptr
         );
 
     protected:
@@ -29,7 +30,8 @@ namespace gdpp::ui {
             std::optional<gdpp::core::LevelDifficultyProfile> profile,
             std::string levelName,
             ActionCallback onRetry,
-            ActionCallback onExitLevel
+            ActionCallback onExitLevel,
+            ActionCallback onWatchRecorded
         );
 
         void onExit() override;
@@ -43,6 +45,7 @@ namespace gdpp::ui {
         cocos2d::CCLabelBMFont* m_submitStatusLabel = nullptr;
         ActionCallback m_onRetry;
         ActionCallback m_onExitLevel;
+        ActionCallback m_onWatchRecorded;
         bool m_actionTaken = false;
         bool m_submitting = false;
     };
