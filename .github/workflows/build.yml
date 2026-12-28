@@ -20,8 +20,8 @@ jobs:
 
       - name: Configure and build gdpp_core & gdpp_tests
         run: |
-          cmake -B build -G Ninja -DGDPP_BUILD_MOD=OFF -DGDPP_BUILD_TESTS=ON
-          cmake --build build
+          cmake -B build -DGDPP_BUILD_MOD=OFF -DGDPP_BUILD_TESTS=ON
+          cmake --build build --parallel
 
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
@@ -33,54 +33,52 @@ jobs:
       matrix:
         config:
           - name: Windows
-            os: geode-windows
+            os: windows-latest
             build-type: RelWithDebInfo
             target: Win64
 
           - name: macOS
-            os: geode-macos
+            os: macos-latest
             target: MacOS
 
+          - name: iOS
+            os: macos-latest
+            target: iOS
+
           - name: Android32
-            os: geode-android
+            os: ubuntu-latest
             target: Android32
 
           - name: Android64
-            os: geode-android
+            os: ubuntu-latest
             target: Android64
-
-          - name: iOS
-            os: geode-ios
-            target: iOS
 
     name: ${{ matrix.config.name }}
     runs-on: ${{ matrix.config.os }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Build the mod
-        uses: https://codeberg.org/geode-sdk/build-geode-mod@main
+        uses: geode-sdk/build-geode-mod@main
         with:
           combine: true
-          export-pdb: true
-          export-symbols: true
           target: ${{ matrix.config.target }}
           build-config: ${{ matrix.config.build-type || 'Release' }}
 
   package:
     name: Package builds
-    runs-on: geode-windows
+    runs-on: ubuntu-latest
     needs: ['build']
 
     steps:
       - name: Combine builds
-        uses: https://codeberg.org/geode-sdk/build-geode-mod/combine@fix-combine
+        uses: geode-sdk/build-geode-mod/combine@main
         id: build
 
       - name: Upload build artifacts
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: Build Output
           path: ${{ steps.build.outputs.build-output }}

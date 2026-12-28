@@ -16,12 +16,14 @@ project(GDPP VERSION 0.1.0 LANGUAGES CXX)
 
 if (DEFINED ENV{GEODE_SDK})
     set(GDPP_BUILD_MOD_DEFAULT ON)
+    set(GDPP_BUILD_TESTS_DEFAULT OFF)
 else()
     set(GDPP_BUILD_MOD_DEFAULT OFF)
+    set(GDPP_BUILD_TESTS_DEFAULT ON)
 endif()
 
 option(GDPP_BUILD_MOD "Build the Geode mod shared library" ${GDPP_BUILD_MOD_DEFAULT})
-option(GDPP_BUILD_TESTS "Build native C++23 unit tests for gdpp_core" ON)
+option(GDPP_BUILD_TESTS "Build native C++23 unit tests for gdpp_core" ${GDPP_BUILD_TESTS_DEFAULT})
 
 # Pure C++23 core library (no Geode/Cocos dependencies)
 file(GLOB_RECURSE GDPP_CORE_SOURCES CONFIGURE_DEPENDS src/core/*.cpp)
