@@ -21,6 +21,8 @@ namespace gdpp::core {
         float y = 15.f;      // Center Y; ground surface is y = 0.f (normal player center = 15.f).
         float vy = 0.f;      // Vertical velocity in GD 60Hz-step units (sign relative to world Y up).
         float speedMult = 1.0f;
+        float modeMinY = 0.f;
+        float modeMaxY = 100000.f;
 
         PlayerMode mode = PlayerMode::Cube;
         bool isUpsideDown = false;

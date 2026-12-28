@@ -232,8 +232,15 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             return;
         }
 
-        // Decompress on main thread via Cocos ZipUtils so Windows builds work even without system zlib.
-        std::string decompressed = cocos2d::ZipUtils::decompressString(rawLevelString, true, 0);
+        // Support both gzip/base64-compressed and raw uncompressed GD level strings.
+        std::string decompressed;
+        if (rawLevelString.rfind("kS", 0) == 0 ||
+            rawLevelString.rfind("kA", 0) == 0 ||
+            rawLevelString.find(';') != std::string::npos) {
+            decompressed = rawLevelString;
+        } else {
+            decompressed = cocos2d::ZipUtils::decompressString(rawLevelString, true, 0);
+        }
         if (decompressed.empty()) {
             FLAlertLayer::create(
                 "GD-PP Scanner",
@@ -291,6 +298,23 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
                 return;
             }
 
+            std::string confidence = pathRes.confidence;
+            if (!pathRes.solved || winRes.actions.size() < 4) {
+                const bool hadExact = !winRes.actions.empty();
+                const float splitX = hadExact
+                    ? (pathRes.progressReached * levelData.levelEndX)
+                    : 0.f;
+                auto fallbackRes = analyzer.analyzeGeometricFallback(levelData, splitX);
+                if (!fallbackRes.actions.empty()) {
+                    winRes = hadExact
+                        ? gdpp::core::WindowAnalyzer::mergeHybridAnalysis(
+                            std::move(winRes), std::move(fallbackRes), splitX
+                          )
+                        : std::move(fallbackRes);
+                    confidence = hadExact ? "hybrid" : "estimated";
+                }
+            }
+
             gdpp::core::StrainEngine strain;
             gdpp::core::StrainProfileMeta meta{
                 .levelId = levelId,
@@ -298,7 +322,7 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
                 .levelLengthX = levelData.levelEndX,
                 .usedMacroFallback = pathRes.usedMacroFallback,
                 .inhumanFlag = pathRes.inhumanFlag,
-                .solverConfidence = pathRes.confidence
+                .solverConfidence = confidence
             };
             auto profile = strain.computeProfile(std::move(winRes.actions), meta);
 

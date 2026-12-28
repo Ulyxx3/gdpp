@@ -262,3 +262,59 @@ GDPP_TEST(EndToEndPipelineLevelToDifficultyProfile) {
     EXPECT_EQ(mgr.state().sections.size(), 100u);
     EXPECT_NEAR(mgr.state().maxPossiblePP, profile.maxPP, 1e-3);
 }
+
+GDPP_TEST(GeometricFallbackProducesCurveOnTriggerBlockedLevel) {
+    LevelData level;
+    auto mk = [](int32_t id, float x, float y) {
+        LevelObject o; o.id = id; o.x = x; o.y = y; return o;
+    };
+
+    // Unsolvable solid wall at x=120 blocking autonomous Beam Search
+    for (float y = 15.f; y <= 255.f; y += 30.f) {
+        level.addObject(mk(1, 120.f, y));
+    }
+
+    // Followed by portals, orbs, tight triple spikes, and a high-altitude (y=600) wave corridor
+    level.addObject(mk(202, 260.f, 45.f)); // 2x speed portal
+    level.addObject(mk(36, 360.f, 60.f));  // Yellow orb
+    level.addObject(mk(8, 390.f, 15.f));   // Tight hazard next to orb
+    level.addObject(mk(8, 560.f, 15.f));   // Triple spike cluster
+    level.addObject(mk(8, 590.f, 15.f));
+    level.addObject(mk(8, 620.f, 15.f));
+    level.addObject(mk(660, 760.f, 600.f)); // High-altitude wave portal
+    level.addObject(mk(203, 790.f, 600.f)); // 3x speed portal
+    level.addObject(mk(8, 920.f, 635.f));
+    level.addObject(mk(8, 920.f, 565.f));
+    level.addObject(mk(8, 1020.f, 635.f));
+    level.addObject(mk(8, 1020.f, 565.f));
+    level.levelEndX = 1200.f;
+    level.finalize();
+
+    // Confirm autonomous solver cannot pass the trigger-gated wall, then fallback produces a full curve.
+    BeamSearchSolver solver;
+    auto pathRes = solver.computePath(level);
+    EXPECT_FALSE(pathRes.solved);
+
+    WindowAnalyzer analyzer;
+    auto fallbackRes = analyzer.analyzeGeometricFallback(level, 0.f);
+    EXPECT_TRUE(!fallbackRes.actions.empty());
+    EXPECT_TRUE(fallbackRes.peakCps > 0.f);
+
+    StrainEngine strain;
+    StrainProfileMeta meta{
+        .levelId = 58225929, // Leyak
+        .levelVersion = 1,
+        .levelLengthX = level.levelEndX,
+        .usedMacroFallback = false,
+        .inhumanFlag = false,
+        .solverConfidence = "estimated"
+    };
+    auto profile = strain.computeProfile(fallbackRes.actions, meta);
+    EXPECT_TRUE(allFinite(profile));
+    EXPECT_EQ(profile.curve.size(), 100u);
+    EXPECT_TRUE(profile.starRating > 0.f);
+    EXPECT_TRUE(profile.maxPP > 0.f);
+    EXPECT_TRUE(profile.peakStrain > 0.f);
+    EXPECT_TRUE(!profile.chokePoints.empty());
+    EXPECT_NEAR(sumWeights(profile), profile.maxPP, 0.5f);
+}

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace gdpp::core {
 
@@ -253,6 +254,289 @@ namespace gdpp::core {
         result.tightestWindowTicks = (tightest == std::numeric_limits<uint16_t>::max()) ? 0 : tightest;
         result.actions = std::move(actions);
         return result;
+    }
+
+    WindowAnalysisResult WindowAnalyzer::analyzeGeometricFallback(
+        LevelData const& level,
+        float startX
+    ) const {
+        WindowAnalysisResult result;
+        result.baselineSurvived = true;
+        if (level.objects.empty()) {
+            return result;
+        }
+
+        // Collect interactive objects sorted along X.
+        std::vector<LevelObject const*> sorted;
+        sorted.reserve(level.objects.size());
+        for (auto const& obj : level.objects) {
+            if (obj.category == ObjectCategory::Portal ||
+                obj.category == ObjectCategory::Orb ||
+                obj.category == ObjectCategory::Pad ||
+                obj.category == ObjectCategory::Hazard ||
+                obj.category == ObjectCategory::Solid) {
+                sorted.push_back(&obj);
+            }
+        }
+        std::sort(sorted.begin(), sorted.end(), [](LevelObject const* a, LevelObject const* b) {
+            return a->x < b->x;
+        });
+
+        PlayerMode mode = level.header.startMode;
+        float speedMult = level.header.startSpeedMult;
+        bool isMini = level.header.startMini;
+        bool isFlipped = level.header.startFlipped;
+        float lastTransitionX = -10000.f;
+        float prevX = 0.f;
+        double estTickD = 0.0;
+
+        auto advanceToX = [&](float x) {
+            if (x > prevX) {
+                float speed = std::max(100.f, PhysicsSim::horizontalSpeed(speedMult));
+                estTickD += (static_cast<double>(x - prevX) / static_cast<double>(speed)) * PHYSICS_TPS;
+                prevX = x;
+            }
+        };
+
+        auto isNearTransition = [&](float x) -> bool {
+            float speed = std::max(100.f, PhysicsSim::horizontalSpeed(speedMult));
+            return std::fabs(x - lastTransitionX) <= speed * 0.5f;
+        };
+
+        auto applyPortalMeta = [&](PortalType pt, float x) {
+            bool changed = false;
+            switch (pt) {
+                case PortalType::Cube:   mode = PlayerMode::Cube; changed = true; break;
+                case PortalType::Ship:   mode = PlayerMode::Ship; changed = true; break;
+                case PortalType::Ball:   mode = PlayerMode::Ball; changed = true; break;
+                case PortalType::UFO:    mode = PlayerMode::UFO; changed = true; break;
+                case PortalType::Wave:   mode = PlayerMode::Wave; changed = true; break;
+                case PortalType::Robot:  mode = PlayerMode::Robot; changed = true; break;
+                case PortalType::Spider: mode = PlayerMode::Spider; changed = true; break;
+                case PortalType::Swing:  mode = PlayerMode::Swing; changed = true; break;
+                case PortalType::GravityNormal:  isFlipped = false; changed = true; break;
+                case PortalType::GravityFlipped: isFlipped = true; changed = true; break;
+                case PortalType::Mini:       isMini = true; changed = true; break;
+                case PortalType::NormalSize: isMini = false; changed = true; break;
+                case PortalType::Speed05x: speedMult = 0.5f; changed = true; break;
+                case PortalType::Speed1x:  speedMult = 1.0f; changed = true; break;
+                case PortalType::Speed2x:  speedMult = 2.0f; changed = true; break;
+                case PortalType::Speed3x:  speedMult = 3.0f; changed = true; break;
+                case PortalType::Speed4x:  speedMult = 4.0f; changed = true; break;
+                default: break;
+            }
+            if (changed) {
+                lastTransitionX = x;
+            }
+        };
+
+        auto estimateVerticalGap = [&](size_t startIdx, float centerX, float refY) -> float {
+            // Find nearest upper & lower hazard/solid bounds around `centerX ± 35`.
+            float bestAbove = refY + 240.f;
+            float bestBelow = refY - 240.f;
+            for (size_t k = startIdx; k > 0; --k) {
+                auto const* o = sorted[k - 1u];
+                if (o->x < centerX - 35.f) break;
+                if (o->category != ObjectCategory::Hazard && o->category != ObjectCategory::Solid) continue;
+                if (o->y > refY + 12.f) bestAbove = std::min(bestAbove, o->y);
+                else if (o->y < refY - 12.f) bestBelow = std::max(bestBelow, o->y);
+            }
+            for (size_t k = startIdx; k < sorted.size(); ++k) {
+                auto const* o = sorted[k];
+                if (o->x > centerX + 35.f) break;
+                if (o->category != ObjectCategory::Hazard && o->category != ObjectCategory::Solid) continue;
+                if (o->y > refY + 12.f) bestAbove = std::min(bestAbove, o->y);
+                else if (o->y < refY - 12.f) bestBelow = std::max(bestBelow, o->y);
+            }
+            return std::max(15.f, bestAbove - bestBelow);
+        };
+
+        (void)isFlipped;
+        std::vector<ActionWindow> actions;
+        const float msPerTick = static_cast<float>(1000.0 / PHYSICS_TPS);
+
+        bool inCluster = false;
+        float clusterStartX = 0.f;
+        float clusterEndX = 0.f;
+        float clusterSumY = 0.f;
+        uint32_t clusterCount = 0;
+        size_t clusterRefIdx = 0;
+
+        auto flushCluster = [&]() {
+            if (!inCluster || clusterCount == 0) {
+                inCluster = false;
+                return;
+            }
+            const float midX = 0.5f * (clusterStartX + clusterEndX);
+            const float avgY = clusterSumY / static_cast<float>(clusterCount);
+            if (midX > startX) {
+                const float span = std::max(0.f, clusterEndX - clusterStartX);
+                const float gapY = estimateVerticalGap(clusterRefIdx, midX, avgY);
+                const float speedFactor = std::clamp(PhysicsSim::horizontalSpeed(speedMult) / 311.58f, 0.8f, 1.9f);
+
+                // Estimate timing window in 240 TPS ticks from cluster width, speed, and vertical gap.
+                float winTicksF = 18.f;
+                if (span >= 55.f || clusterCount >= 3u) {
+                    winTicksF = 4.5f; // Triple spike / long hazard cluster
+                } else if (span >= 22.f || clusterCount == 2u) {
+                    winTicksF = 8.5f; // Double spike / paired hazards
+                }
+                if (gapY < 90.f) {
+                    float gapRatio = std::clamp((gapY - 22.f) / 68.f, 0.15f, 1.0f);
+                    winTicksF = std::min(winTicksF, 2.0f + 10.0f * gapRatio);
+                }
+                if (isMini) {
+                    winTicksF *= 0.88f;
+                }
+                winTicksF /= std::pow(speedFactor, 0.45f);
+                uint16_t winTicks = static_cast<uint16_t>(std::clamp(std::lround(winTicksF), 1l, 28l));
+
+                // Recompute tick at midX
+                float dtBack = (midX < prevX) ? ((prevX - midX) / std::max(100.f, PhysicsSim::horizontalSpeed(speedMult))) : 0.f;
+                uint32_t tick = static_cast<uint32_t>(std::max(0.0, estTickD - dtBack * PHYSICS_TPS));
+
+                actions.push_back(ActionWindow{
+                    .tick = tick,
+                    .xPos = midX,
+                    .isPress = true,
+                    .windowTicks = winTicks,
+                    .windowMs = static_cast<float>(winTicks) * msPerTick,
+                    .localCps = 0.f,
+                    .mode = mode,
+                    .speedMult = speedMult,
+                    .isTransition = isNearTransition(midX),
+                    .strainValue = 0.f
+                });
+            }
+            inCluster = false;
+            clusterCount = 0;
+        };
+
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            auto const* obj = sorted[i];
+            advanceToX(obj->x);
+
+            if (obj->category == ObjectCategory::Portal) {
+                flushCluster();
+                applyPortalMeta(obj->portalType, obj->x);
+                continue;
+            }
+
+            if (obj->category == ObjectCategory::Orb) {
+                flushCluster();
+                if (obj->x <= startX) continue;
+                float dxPerTick = PhysicsSim::horizontalSpeed(speedMult) * PhysicsSim::DT;
+                float orbSpan = std::max(24.f, obj->circleRadius * 2.f * std::max(obj->scaleX, obj->scaleY));
+                float rawWin = orbSpan / std::max(0.4f, dxPerTick);
+
+                // Tighten window if hazards sit within ±65 units of the orb.
+                uint32_t nearbyHazards = 0;
+                for (size_t k = i; k > 0 && sorted[k - 1u]->x >= obj->x - 65.f; --k) {
+                    if (sorted[k - 1u]->category == ObjectCategory::Hazard) ++nearbyHazards;
+                }
+                for (size_t k = i + 1; k < sorted.size() && sorted[k]->x <= obj->x + 65.f; ++k) {
+                    if (sorted[k]->category == ObjectCategory::Hazard) ++nearbyHazards;
+                }
+                if (nearbyHazards >= 2u) rawWin *= 0.45f;
+                else if (nearbyHazards == 1u) rawWin *= 0.72f;
+
+                uint16_t winTicks = static_cast<uint16_t>(std::clamp(std::lround(rawWin), 2l, 18l));
+                actions.push_back(ActionWindow{
+                    .tick = static_cast<uint32_t>(std::max(0.0, estTickD)),
+                    .xPos = obj->x,
+                    .isPress = true,
+                    .windowTicks = winTicks,
+                    .windowMs = static_cast<float>(winTicks) * msPerTick,
+                    .localCps = 0.f,
+                    .mode = mode,
+                    .speedMult = speedMult,
+                    .isTransition = isNearTransition(obj->x),
+                    .strainValue = 0.f
+                });
+                continue;
+            }
+
+            if (obj->category == ObjectCategory::Hazard) {
+                if (!inCluster) {
+                    inCluster = true;
+                    clusterStartX = obj->x;
+                    clusterEndX = obj->x;
+                    clusterSumY = obj->y;
+                    clusterCount = 1;
+                    clusterRefIdx = i;
+                } else if (obj->x - clusterEndX <= 75.f) {
+                    clusterEndX = obj->x;
+                    clusterSumY += obj->y;
+                    ++clusterCount;
+                } else {
+                    flushCluster();
+                    inCluster = true;
+                    clusterStartX = obj->x;
+                    clusterEndX = obj->x;
+                    clusterSumY = obj->y;
+                    clusterCount = 1;
+                    clusterRefIdx = i;
+                }
+            }
+        }
+        flushCluster();
+
+        // Compute local CPS across synthesized actions (max of 1.0s & 0.5s centered windows).
+        uint16_t tightest = std::numeric_limits<uint16_t>::max();
+        for (size_t i = 0; i < actions.size(); ++i) {
+            const uint32_t t0 = actions[i].tick;
+            uint32_t c1s = 0;
+            uint32_t c05s = 0;
+            for (auto const& other : actions) {
+                uint32_t d = (other.tick > t0) ? (other.tick - t0) : (t0 - other.tick);
+                if (d <= 120u) ++c1s;
+                if (d <= 60u) ++c05s;
+            }
+            float cps = std::max(static_cast<float>(c1s), static_cast<float>(c05s) * 2.f);
+            actions[i].localCps = cps;
+            result.peakCps = std::max(result.peakCps, cps);
+            tightest = std::min(tightest, actions[i].windowTicks);
+        }
+
+        result.tightestWindowTicks = (tightest == std::numeric_limits<uint16_t>::max()) ? 0 : tightest;
+        result.actions = std::move(actions);
+        return result;
+    }
+
+    WindowAnalysisResult WindowAnalyzer::mergeHybridAnalysis(
+        WindowAnalysisResult exact,
+        WindowAnalysisResult fallback,
+        float splitX
+    ) {
+        WindowAnalysisResult merged;
+        merged.baselineSurvived = exact.baselineSurvived;
+        merged.cancelled = exact.cancelled || fallback.cancelled;
+
+        merged.actions.reserve(exact.actions.size() + fallback.actions.size());
+        for (auto& a : exact.actions) {
+            if (a.xPos <= splitX) {
+                merged.actions.push_back(std::move(a));
+            }
+        }
+        for (auto& a : fallback.actions) {
+            if (a.xPos > splitX) {
+                merged.actions.push_back(std::move(a));
+            }
+        }
+
+        std::sort(merged.actions.begin(), merged.actions.end(), [](ActionWindow const& a, ActionWindow const& b) {
+            return a.tick < b.tick;
+        });
+
+        uint16_t tightest = std::numeric_limits<uint16_t>::max();
+        for (auto const& a : merged.actions) {
+            merged.peakCps = std::max(merged.peakCps, a.localCps);
+            if (a.windowTicks > 0) {
+                tightest = std::min(tightest, a.windowTicks);
+            }
+        }
+        merged.tightestWindowTicks = (tightest == std::numeric_limits<uint16_t>::max()) ? 0 : tightest;
+        return merged;
     }
 
 } // namespace gdpp::core

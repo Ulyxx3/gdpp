@@ -36,6 +36,20 @@ namespace gdpp::core {
             std::atomic<bool> const* cancelFlag = nullptr
         ) const;
 
+        /// @brief Geometric obstacle-gap fallback for complex 2.1/2.2 trigger-heavy levels where
+        /// autonomous Beam Search cannot clear every trigger.
+        [[nodiscard]] WindowAnalysisResult analyzeGeometricFallback(
+            LevelData const& level,
+            float startX = 0.f
+        ) const;
+
+        /// @brief Keeps exact perturbed windows for `xPos <= splitX` and fills `(splitX, end]` from fallback.
+        [[nodiscard]] static WindowAnalysisResult mergeHybridAnalysis(
+            WindowAnalysisResult exact,
+            WindowAnalysisResult fallback,
+            float splitX
+        );
+
     private:
         WindowAnalyzerConfig m_config;
     };

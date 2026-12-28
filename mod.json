@@ -81,6 +81,12 @@
             "default": 1.0,
             "min": 0.5,
             "max": 1.5
+        },
+        "enforce-anticheat": {
+            "name": "Enforce Run Integrity (Anticheat)",
+            "description": "When enabled, flags runs using Eclipse cheats, Practice Mode, or StartPos as Unranked. Disabled by default for testing.",
+            "type": "bool",
+            "default": false
         }
     }
 }

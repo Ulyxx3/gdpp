@@ -125,11 +125,45 @@ namespace gdpp::core {
         switch (objectId) {
             case 8:
             case 103:
+            case 135:
             case 144:
             case 145:
+            case 177:
+            case 178:
+            case 179:
             case 205:
+            case 216:
+            case 217:
+            case 218:
+            case 392:
+            case 393:
+            case 421:
+            case 422:
             case 458:
+            case 459:
+            case 460:
+            case 675:
+            case 676:
+            case 677:
             case 1715:
+            case 1716:
+            case 1717:
+            case 1718:
+            case 1719:
+            case 1720:
+            case 1721:
+            case 1722:
+            case 1723:
+            case 1724:
+            case 1725:
+            case 1726:
+            case 1727:
+            case 1728:
+            case 1729:
+            case 1730:
+            case 1731:
+            case 1732:
+            case 1733:
                 c.category = ObjectCategory::Hazard;
                 c.hitboxW = 6.f;
                 c.hitboxH = 12.f;
@@ -219,7 +253,11 @@ namespace gdpp::core {
             case 470:
             case 471:
             case 472:
+            case 503:
+            case 504:
+            case 505:
             case 1191:
+            case 1816:
                 c.category = ObjectCategory::Solid;
                 c.hitboxW = 30.f;
                 c.hitboxH = 30.f;
@@ -432,6 +470,15 @@ namespace gdpp::core {
                 return c;
             default:
                 break;
+        }
+
+        // Additional 2.0/2.1 solid block ID ranges.
+        if ((objectId >= 681 && objectId <= 700) ||
+            (objectId >= 1228 && objectId <= 1260)) {
+            c.category = ObjectCategory::Solid;
+            c.hitboxW = 30.f;
+            c.hitboxH = 30.f;
+            return c;
         }
 
         // Common slope ID ranges in GD.

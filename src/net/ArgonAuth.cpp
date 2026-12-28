@@ -3,8 +3,17 @@
 #include <Geode/loader/Loader.hpp>
 #include <Geode/utils/async.hpp>
 
-#if __has_include(<dankmeme.argon/include/argon.hpp>)
+#if __has_include(<dankmeme.argon/argon.hpp>)
+    #include <dankmeme.argon/argon.hpp>
+    #define GDPP_HAS_ARGON_HEADER 1
+#elif __has_include(<dankmeme.argon/argon/argon.hpp>)
+    #include <dankmeme.argon/argon/argon.hpp>
+    #define GDPP_HAS_ARGON_HEADER 1
+#elif __has_include(<dankmeme.argon/include/argon.hpp>)
     #include <dankmeme.argon/include/argon.hpp>
+    #define GDPP_HAS_ARGON_HEADER 1
+#elif __has_include(<dankmeme.argon/include/argon/argon.hpp>)
+    #include <dankmeme.argon/include/argon/argon.hpp>
     #define GDPP_HAS_ARGON_HEADER 1
 #elif __has_include(<argon.hpp>)
     #include <argon.hpp>

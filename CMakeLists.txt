@@ -74,6 +74,13 @@ if (GDPP_BUILD_MOD)
     target_link_libraries(${PROJECT_NAME} gdpp_core)
 
     setup_geode_mod(${PROJECT_NAME})
+
+    file(GLOB_RECURSE GDPP_ARGON_HEADERS "${CMAKE_CURRENT_BINARY_DIR}/geode-deps/dankmeme.argon/*.hpp")
+    if (GDPP_ARGON_HEADERS)
+        message(STATUS "GD-PP found Argon API headers: ${GDPP_ARGON_HEADERS}")
+    else()
+        message(STATUS "GD-PP did not find Argon headers in ${CMAKE_CURRENT_BINARY_DIR}/geode-deps/dankmeme.argon")
+    endif()
 endif()
 
 # Native unit tests (runs without Geode SDK or Geometry Dash)

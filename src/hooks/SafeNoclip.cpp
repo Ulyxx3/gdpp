@@ -20,6 +20,9 @@ namespace {
     constexpr float TINT_FADE_DURATION = 0.35f;
 
     gdpp::core::RunIntegrityStatus evaluateIntegrity(PlayLayer* pl) {
+        if (!Mod::get()->getSettingValue<bool>("enforce-anticheat")) {
+            return gdpp::core::RunIntegrityStatus{};
+        }
         auto status = gdpp::bridge::EclipseBridge::checkRunIntegrity();
         if (pl->m_isPracticeMode) {
             status.addViolation("Practice mode active");
@@ -279,7 +282,8 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
             return;
         }
 
-        if (pl->m_isPracticeMode && session.state().integrity.isRanked) {
+        if (Mod::get()->getSettingValue<bool>("enforce-anticheat") &&
+            pl->m_isPracticeMode && session.state().integrity.isRanked) {
             session.markUnranked("Practice mode active");
         }
 

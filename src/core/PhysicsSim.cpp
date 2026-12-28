@@ -230,16 +230,48 @@ namespace gdpp::core {
             }
         }
 
-        void applyPortal(SimState& state, PortalType portal) noexcept {
+        void applyPortal(SimState& state, PortalType portal, float portalY) noexcept {
             switch (portal) {
-                case PortalType::Cube: state.mode = PlayerMode::Cube; break;
-                case PortalType::Ship: state.mode = PlayerMode::Ship; break;
-                case PortalType::Ball: state.mode = PlayerMode::Ball; break;
-                case PortalType::UFO: state.mode = PlayerMode::UFO; break;
-                case PortalType::Wave: state.mode = PlayerMode::Wave; break;
-                case PortalType::Robot: state.mode = PlayerMode::Robot; break;
-                case PortalType::Spider: state.mode = PlayerMode::Spider; break;
-                case PortalType::Swing: state.mode = PlayerMode::Swing; break;
+                case PortalType::Cube:
+                    state.mode = PlayerMode::Cube;
+                    state.modeMinY = 0.f;
+                    state.modeMaxY = 100000.f;
+                    break;
+                case PortalType::Ship:
+                    state.mode = PlayerMode::Ship;
+                    state.modeMinY = std::max(0.f, portalY - 165.f);
+                    state.modeMaxY = portalY + 165.f;
+                    break;
+                case PortalType::Ball:
+                    state.mode = PlayerMode::Ball;
+                    state.modeMinY = std::max(0.f, portalY - 165.f);
+                    state.modeMaxY = portalY + 165.f;
+                    break;
+                case PortalType::UFO:
+                    state.mode = PlayerMode::UFO;
+                    state.modeMinY = std::max(0.f, portalY - 165.f);
+                    state.modeMaxY = portalY + 165.f;
+                    break;
+                case PortalType::Wave:
+                    state.mode = PlayerMode::Wave;
+                    state.modeMinY = std::max(0.f, portalY - 165.f);
+                    state.modeMaxY = portalY + 165.f;
+                    break;
+                case PortalType::Robot:
+                    state.mode = PlayerMode::Robot;
+                    state.modeMinY = 0.f;
+                    state.modeMaxY = 100000.f;
+                    break;
+                case PortalType::Spider:
+                    state.mode = PlayerMode::Spider;
+                    state.modeMinY = 0.f;
+                    state.modeMaxY = 100000.f;
+                    break;
+                case PortalType::Swing:
+                    state.mode = PlayerMode::Swing;
+                    state.modeMinY = std::max(0.f, portalY - 165.f);
+                    state.modeMaxY = portalY + 165.f;
+                    break;
                 case PortalType::GravityNormal: state.isUpsideDown = false; break;
                 case PortalType::GravityFlipped: state.isUpsideDown = true; break;
                 case PortalType::Mini: state.isMini = true; break;
@@ -460,8 +492,9 @@ namespace gdpp::core {
                                    state.mode == PlayerMode::Swing);
         bool landed = false;
 
-        if (state.y - newHalf <= GROUND_Y) {
-            state.y = GROUND_Y + newHalf;
+        const float activeFloorY = isFlyingMode ? std::max(GROUND_Y, state.modeMinY) : GROUND_Y;
+        if (state.y - newHalf <= activeFloorY) {
+            state.y = activeFloorY + newHalf;
             if ((!state.isUpsideDown && state.vy <= 0.f) || (state.isUpsideDown && isFlyingMode)) {
                 state.vy = 0.f;
                 landed = !state.isUpsideDown || state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider;
@@ -471,7 +504,8 @@ namespace gdpp::core {
             }
         }
 
-        const float activeCeilY = isFlyingMode ? std::min(level.ceilingY, DEFAULT_MODE_CEILING_Y) : level.ceilingY;
+        const float portalCeil = (state.modeMaxY < 50000.f) ? state.modeMaxY : DEFAULT_MODE_CEILING_Y;
+        const float activeCeilY = isFlyingMode ? std::min(level.ceilingY, portalCeil) : level.ceilingY;
         if (state.y + newHalf >= activeCeilY) {
             state.y = activeCeilY - newHalf;
             if (state.vy > 0.f) {
@@ -610,7 +644,7 @@ namespace gdpp::core {
                         AABB pbox = LevelData::computeObjectAABB(obj, ox, oy);
                         if (outer.intersects(pbox)) {
                             state.markObjectUsed(obj.index);
-                            applyPortal(state, obj.portalType);
+                            applyPortal(state, obj.portalType, oy);
                         }
                         break;
                     }
