@@ -1,7 +1,9 @@
 #include "bridge/EclipseBridge.hpp"
 #include "core/SessionManager.hpp"
+#include "ui/PPHudLayer.hpp"
+#include "ui/RunResultsPopup.hpp"
 
-#include <Geode/binding/FLAlertLayer.hpp>
+#include <Geode/binding/EndLevelLayer.hpp>
 #include <Geode/binding/GameStatsManager.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GJGameLevel.hpp>
@@ -9,7 +11,6 @@
 #include <Geode/modify/PlayLayer.hpp>
 
 #include <algorithm>
-#include <sstream>
 
 using namespace geode::prelude;
 
@@ -44,33 +45,6 @@ namespace {
         return std::clamp(percent, 0.0, 100.0);
     }
 
-    void showRunSummaryPopup(gdpp::core::LivePPRunState const& state, std::string const& levelName) {
-        std::ostringstream oss;
-        oss << "<cy>" << (levelName.empty() ? "Level" : levelName) << "</c>\n";
-        oss << (state.integrity.isRanked
-            ? "<cg>Status: RANKED (Safe Mode)</c>\n"
-            : "<cr>Status: UNRANKED (Safe Mode)</c>\n");
-        oss << "Noclip Misses: " << state.totalNoclipMisses << "\n";
-        oss << "Colliding Ticks: " << state.deadTicks << " / " << state.totalTicks << "\n";
-        oss << "Live PP: " << fmt::format("{:.1f} / {:.1f}", state.currentPP, state.maxPossiblePP)
-            << " <cj>(full scoring in Phase 4)</c>";
-
-        if (!state.integrity.violations.empty()) {
-            oss << "\n\n<cr>Integrity Flags:</c>";
-            for (const auto& v : state.integrity.violations) {
-                oss << "\n- " << v;
-            }
-        }
-
-        if (auto* popup = FLAlertLayer::create(
-            "GD-PP Safe Mode Summary",
-            oss.str(),
-            "OK"
-        )) {
-            popup->show();
-        }
-    }
-
 } // namespace
 
 class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
@@ -79,6 +53,7 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         std::uint32_t m_frozenAttempts = 0;
         bool m_originalTestMode = false;
         cocos2d::CCLayerColor* m_noclipTint = nullptr;
+        gdpp::ui::PPHudLayer* m_hud = nullptr;
         float m_tintTimer = 0.f;
         bool m_tintActive = false;
     };
@@ -125,6 +100,21 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             m_fields->m_noclipTint = tint;
         }
 
+        if (Mod::get()->getSettingValue<bool>("show-hud") && m_uiLayer) {
+            auto winSize = CCDirector::sharedDirector()->getWinSize();
+            float hudScale = std::clamp(
+                static_cast<float>(Mod::get()->getSettingValue<double>("hud-scale")),
+                0.5f,
+                1.5f
+            );
+            auto* hud = gdpp::ui::PPHudLayer::create(session.activeProfile());
+            hud->setID("gdpp-pp-hud"_spr);
+            hud->setScale(hudScale);
+            hud->setPosition({10.f, winSize.height - 28.f});
+            m_uiLayer->addChild(hud, 960);
+            m_fields->m_hud = hud;
+        }
+
         log::info("GD-PP Safe-Noclip active for level {} (v{})", levelId, level->m_levelVersion);
         return true;
     }
@@ -148,8 +138,9 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
 
         if (player == m_player1 || player == m_player2) {
             int32_t objId = object ? static_cast<int32_t>(object->m_objectID) : -1;
+            uintptr_t obstacleKey = reinterpret_cast<uintptr_t>(object);
             float px = player ? player->getPositionX() : 0.f;
-            session.onNoclipCollision(px, m_gameState.m_currentProgress, objId);
+            session.onNoclipCollision(px, m_gameState.m_currentProgress, objId, obstacleKey);
 
             if (m_fields->m_noclipTint) {
                 m_fields->m_tintTimer = 0.f;
@@ -182,6 +173,10 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
                     m_fields->m_noclipTint->setOpacity(static_cast<GLubyte>(maxAlpha * (1.f - progress)));
                 }
             }
+
+            if (m_fields->m_hud) {
+                m_fields->m_hud->updateFromSession(dt);
+            }
         }
 
         PlayLayer::postUpdate(dt);
@@ -212,6 +207,9 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         }
 
         session.resetAttempt(evaluateIntegrity(this));
+        if (m_fields->m_hud) {
+            m_fields->m_hud->resetDisplay();
+        }
     }
 
     void levelComplete() {
@@ -223,6 +221,9 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         // Strict Safe Mode: keep m_isTestMode true so GD awards zero stars/orbs/submissions.
         this->m_isTestMode = true;
         auto snapshot = session.completeRun();
+        auto profileSnapshot = session.activeProfile();
+        std::string levelName = session.levelName();
+
         if (auto* gsm = GameStatsManager::sharedState()) {
             gsm->setStat("1", m_fields->m_frozenJumps);
             gsm->setStat("2", m_fields->m_frozenAttempts);
@@ -231,7 +232,28 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         PlayLayer::levelComplete();
         this->m_isTestMode = true;
 
-        showRunSummaryPopup(snapshot, session.levelName());
+        // Replace RobTop's EndLevelLayer with the GD-PP Run Results popup.
+        if (auto* endLayer = this->getChildByType<EndLevelLayer>(0)) {
+            endLayer->removeFromParent();
+        }
+
+        WeakRef<GDPPSafeNoclipPlayLayer> selfRef = this;
+        auto* popup = gdpp::ui::RunResultsPopup::create(
+            std::move(snapshot),
+            std::move(profileSnapshot),
+            std::move(levelName),
+            [selfRef]() {
+                if (auto self = selfRef.lock()) {
+                    self->resetLevelFromStart();
+                }
+            },
+            [selfRef]() {
+                if (auto self = selfRef.lock()) {
+                    self->onQuit();
+                }
+            }
+        );
+        popup->show();
     }
 
     void onQuit() {
@@ -262,6 +284,9 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
         }
 
         float px = m_player1 ? m_player1->getPositionX() : 0.f;
+        if (m_gameState.m_isDualMode && m_player2) {
+            px = std::max(px, m_player2->getPositionX());
+        }
         float progressPct = static_cast<float>(computeActualProgress(this));
         session.onPhysicsTick(px, progressPct, m_gameState.m_currentProgress);
     }

@@ -67,9 +67,10 @@ namespace gdpp::core {
         m_state.active = true;
         m_state.completed = false;
 
+        m_ppEngine.loadProfile(m_profile);
         if (m_profile.has_value()) {
             m_state.maxPossiblePP = m_profile->maxPP;
-            populateSectionsFromProfile();
+            m_ppEngine.syncToState(m_state);
         }
 
         m_wouldDieTick = false;
@@ -153,11 +154,21 @@ namespace gdpp::core {
         m_state.deadTicks = 0;
         m_state.totalTicks = 0;
         m_state.currentTick = 0;
+        m_state.effectiveMisses = 0.f;
+        m_state.cleanChokes = 0;
+        m_state.cleanSections = 0;
+        m_state.failedSections = 0;
+        m_state.chokeHudStatus = ChokeHudStatus::Clean;
         m_state.integrity = std::move(integrity);
 
-        for (auto& section : m_state.sections) {
-            section.status = SectionStatus::Pending;
-            section.hitsInSection = 0;
+        m_ppEngine.reset();
+        if (m_ppEngine.hasProfile()) {
+            m_ppEngine.syncToState(m_state);
+        } else {
+            for (auto& section : m_state.sections) {
+                section.status = SectionStatus::Pending;
+                section.hitsInSection = 0;
+            }
         }
 
         m_wouldDieTick = false;
@@ -168,22 +179,28 @@ namespace gdpp::core {
     void SessionManager::onNoclipCollision(
         float playerX,
         uint32_t rawHalfTickProgress,
-        int32_t objectId
+        int32_t objectId,
+        uintptr_t obstacleKey
     ) {
         if (!m_state.active || m_state.completed) {
             return;
         }
 
+        const uint32_t tick = halfTicksToTicks(rawHalfTickProgress);
         m_wouldDieTick = true;
         m_lastCollision = NoclipCollisionEvent{
             .playerX = playerX,
-            .tick = halfTicksToTicks(rawHalfTickProgress),
+            .tick = tick,
             .objectId = objectId
         };
+
+        if (m_ppEngine.hasProfile()) {
+            m_ppEngine.onCollision(playerX, tick, obstacleKey);
+        }
     }
 
     void SessionManager::onPhysicsTick(
-        float /*playerX*/,
+        float playerX,
         float progressPct,
         uint32_t rawHalfTickProgress
     ) {
@@ -191,15 +208,21 @@ namespace gdpp::core {
             return;
         }
 
-        m_state.currentTick = halfTicksToTicks(rawHalfTickProgress);
+        const uint32_t tick = halfTicksToTicks(rawHalfTickProgress);
+        m_state.currentTick = tick;
         m_state.totalTicks++;
         m_state.progressPct = std::clamp(progressPct, 0.f, 100.f);
 
         if (m_wouldDieTick) {
             m_state.deadTicks++;
-            if (!m_deadLastTick) {
+            if (!m_deadLastTick && !m_ppEngine.hasProfile()) {
                 m_state.totalNoclipMisses++;
             }
+        }
+
+        if (m_ppEngine.hasProfile()) {
+            m_ppEngine.onPhysicsTick(playerX, m_state.progressPct, tick);
+            m_ppEngine.syncToState(m_state);
         }
 
         m_deadLastTick = m_wouldDieTick;
@@ -218,11 +241,20 @@ namespace gdpp::core {
             return m_state;
         }
 
+        if (m_ppEngine.hasProfile()) {
+            m_ppEngine.completeRun();
+            m_ppEngine.syncToState(m_state);
+        }
+
         m_state.completed = true;
         m_state.progressPct = 100.f;
         m_wouldDieTick = false;
         m_deadLastTick = false;
         return m_state;
+    }
+
+    std::vector<PPEvent> SessionManager::drainEvents() {
+        return m_ppEngine.drainEvents();
     }
 
     void SessionManager::endSession() {
@@ -234,6 +266,7 @@ namespace gdpp::core {
         m_deadLastTick = false;
         m_lastCollision.reset();
         m_profile.reset();
+        m_ppEngine.loadProfile(std::nullopt);
         m_state = LivePPRunState{};
     }
 

@@ -280,9 +280,21 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             return;
         }
 
+        const int32_t levelId = m_level->m_levelID.value();
+        const int32_t levelVersion = m_level->m_levelVersion;
+        if (!gdpp::core::SessionManager::get().getCachedProfile(levelId, levelVersion).has_value()) {
+            FLAlertLayer::create(
+                "GD-PP Not Scanned",
+                "This level has no difficulty profile yet.\n\n"
+                "Click <cy>Scan</c> (or open the graph to <cj>Load Replay</c>) before launching <cg>Play PP</c>.",
+                "OK"
+            )->show();
+            return;
+        }
+
         gdpp::core::SessionManager::get().armForLevel(
-            m_level->m_levelID.value(),
-            m_level->m_levelVersion,
+            levelId,
+            levelVersion,
             m_level->m_levelName
         );
         this->onPlay(sender);

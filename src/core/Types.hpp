@@ -92,6 +92,28 @@ namespace gdpp::core {
         Failed
     };
 
+    enum class ChokeHudStatus : uint8_t {
+        Clean,
+        Approaching,
+        Cleared,
+        Missed
+    };
+
+    enum class PPEventType : uint8_t {
+        None,
+        CleanSectionPassed,
+        CleanChokePassed,
+        MissPenaltyApplied,
+        ApproachingChoke
+    };
+
+    struct PPEvent {
+        PPEventType type = PPEventType::None;
+        float deltaPP = 0.f;
+        uint32_t chokeId = 0;
+        uint32_t tick = 0;
+    };
+
     struct SectionRunState {
         uint32_t sectionIndex = 0;
         float startX = 0.f;
@@ -128,9 +150,15 @@ namespace gdpp::core {
         float maxPossiblePP = 0.f;
         float progressPct = 0.f;
         uint32_t totalNoclipMisses = 0;
+        float effectiveMisses = 0.f;
         uint32_t deadTicks = 0;
         uint32_t totalTicks = 0;
         uint32_t currentTick = 0;
+        uint32_t cleanChokes = 0;
+        uint32_t totalChokes = 0;
+        uint32_t cleanSections = 0;
+        uint32_t failedSections = 0;
+        ChokeHudStatus chokeHudStatus = ChokeHudStatus::Clean;
         RunIntegrityStatus integrity;
         std::vector<SectionRunState> sections;
     };

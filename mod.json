@@ -67,6 +67,20 @@
             "default": 45.0,
             "min": 0.0,
             "max": 100.0
+        },
+        "show-hud": {
+            "name": "Show In-Game PP HUD",
+            "description": "Display the live PP counter, choke status, and mini difficulty curve while playing PP Mode.",
+            "type": "bool",
+            "default": true
+        },
+        "hud-scale": {
+            "name": "PP HUD Scale",
+            "description": "Scale factor for the live in-game PP HUD overlay.",
+            "type": "float",
+            "default": 1.0,
+            "min": 0.5,
+            "max": 1.5
         }
     }
 }

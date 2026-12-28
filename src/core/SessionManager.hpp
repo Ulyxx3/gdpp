@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PPEngine.hpp"
 #include "Types.hpp"
 
 #include <cstdint>
@@ -46,7 +47,12 @@ namespace gdpp::core {
         void resetAttempt(RunIntegrityStatus integrity = {});
 
         /// @brief Records a suppressed `destroyPlayer` collision during the current physics tick.
-        void onNoclipCollision(float playerX, uint32_t rawHalfTickProgress, int32_t objectId = -1);
+        void onNoclipCollision(
+            float playerX,
+            uint32_t rawHalfTickProgress,
+            int32_t objectId = -1,
+            uintptr_t obstacleKey = 0
+        );
 
         /// @brief Advances collision/progress tracking once per physics tick (mirrors eclipse_ulyx Noclip).
         void onPhysicsTick(float playerX, float progressPct, uint32_t rawHalfTickProgress);
@@ -56,6 +62,9 @@ namespace gdpp::core {
 
         /// @brief Finalizes the active run on level completion and returns a state snapshot.
         LivePPRunState completeRun();
+
+        /// @brief Drains queued PP HUD events (clean chokes, misses, approaching warnings).
+        [[nodiscard]] std::vector<PPEvent> drainEvents();
 
         /// @brief Tears down the active PP session and disarms any pending launch.
         void endSession();
@@ -85,6 +94,7 @@ namespace gdpp::core {
         std::optional<NoclipCollisionEvent> m_lastCollision;
         std::optional<LevelDifficultyProfile> m_profile;
         std::unordered_map<uint64_t, LevelDifficultyProfile> m_profileCache;
+        PPEngine m_ppEngine;
         LivePPRunState m_state;
     };
 
