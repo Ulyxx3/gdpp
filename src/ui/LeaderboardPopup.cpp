@@ -394,8 +394,9 @@ namespace gdpp::ui {
     }
 
     void LeaderboardPopup::onOpenPlayer(CCObject* sender) {
-        if (!sender) return;
-        int32_t accId = static_cast<int32_t>(sender->getTag());
+        auto* node = typeinfo_cast<CCNode*>(sender);
+        if (!node) return;
+        int32_t accId = static_cast<int32_t>(node->getTag());
         if (accId > 0) {
             PlayerProfilePopup::create(accId)->show();
         }

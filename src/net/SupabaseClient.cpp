@@ -5,7 +5,6 @@
 #include <Geode/utils/web.hpp>
 #include <matjson.hpp>
 
-#include <chrono>
 #include <memory>
 
 using namespace geode::prelude;
@@ -31,7 +30,7 @@ namespace gdpp::net {
             req.header("apikey", anonKey);
             req.header("Authorization", fmt::format("Bearer {}", anonKey));
             req.header("Content-Type", "application/json");
-            req.timeout(std::chrono::seconds(15));
+            req.timeout(asp::Duration::fromSecs(15));
             return req;
         }
 

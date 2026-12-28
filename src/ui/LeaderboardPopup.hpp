@@ -43,8 +43,8 @@ namespace gdpp::ui {
         std::string m_levelName;
         int32_t m_selfAccountId = 0;
 
-        cocos2d::CCMenuItemSpriteExtra* m_globalTabBtn = nullptr;
-        cocos2d::CCMenuItemSpriteExtra* m_levelTabBtn = nullptr;
+        CCMenuItemSpriteExtra* m_globalTabBtn = nullptr;
+        CCMenuItemSpriteExtra* m_levelTabBtn = nullptr;
         cocos2d::CCLabelBMFont* m_headerLabel = nullptr;
         cocos2d::CCLabelBMFont* m_statusLabel = nullptr;
         cocos2d::CCLabelBMFont* m_selfBarLabel = nullptr;
