@@ -394,7 +394,7 @@ namespace gdpp::ui {
         filter.files.insert("*.gdr");
         filter.files.insert("*.json");
 
-        std::filesystem::path defaultPath = Mod::get()->getSaveDir()
+        auto defaultPath = Mod::get()->getSaveDir()
             / fmt::format("gdpp_{}.gdr", sanitizeFilename(levelName));
 
         WeakRef<LevelAnalysisPopup> selfRef = this;
@@ -424,7 +424,7 @@ namespace gdpp::ui {
                 if (auto self = selfRef.lock()) {
                     if (self->m_statusLabel) {
                         self->m_statusLabel->setColor({115, 245, 150});
-                        self->m_statusLabel->setString(fmt::format("Exported to {}", path.filename().string()).c_str());
+                        self->m_statusLabel->setString(fmt::format("Exported to {}", std::string(path.filename().value_or({}))).c_str());
                     }
                 }
             }
