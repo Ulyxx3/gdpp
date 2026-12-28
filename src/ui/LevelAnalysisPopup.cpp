@@ -424,7 +424,9 @@ namespace gdpp::ui {
                 if (auto self = selfRef.lock()) {
                     if (self->m_statusLabel) {
                         self->m_statusLabel->setColor({115, 245, 150});
-                        self->m_statusLabel->setString(fmt::format("Exported to {}", std::string(path.filename().value_or({}))).c_str());
+                        auto fname = path.filename();
+                        std::string fnameStr = fname ? std::string(*fname) : std::string("replay.gdr");
+                        self->m_statusLabel->setString(fmt::format("Exported to {}", fnameStr).c_str());
                     }
                 }
             }
