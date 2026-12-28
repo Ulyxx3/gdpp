@@ -330,9 +330,6 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
         }
         auto due = session.pollAutoplayInputs(m_gameState.m_currentProgress);
         for (auto const& inp : due) {
-            #ifdef GEODE_IS_MOBILE
-            m_allowedButtons.clear();
-            #endif
             this->simulateAutoplayClick(PlayerButton::Jump, inp.isPress, inp.isPlayer2);
         }
     }
