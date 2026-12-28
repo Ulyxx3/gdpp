@@ -3,7 +3,9 @@
 #include "core/SessionManager.hpp"
 #include "core/StrainEngine.hpp"
 #include "core/WindowAnalyzer.hpp"
+#include "net/SupabaseClient.hpp"
 #include "ui/DifficultyGraphNode.hpp"
+#include "ui/LeaderboardPopup.hpp"
 #include "ui/LevelAnalysisPopup.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
@@ -26,6 +28,7 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         WeakRef<gdpp::ui::LevelAnalysisPopup> m_openPopup;
         std::shared_ptr<std::atomic<bool>> m_cancelFlag;
         bool m_scanning = false;
+        bool m_fetchedRemote = false;
     };
 
     ~GDPPLevelInfoLayer() {
@@ -126,13 +129,53 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         this->addChild(menu, 20);
         m_fields->m_gdppMenu = menu;
 
-        // Immediately hydrate from in-memory session cache if already scanned
+        // Immediately hydrate from in-memory session cache if already scanned; otherwise try Supabase.
         if (auto cached = gdpp::core::SessionManager::get().getCachedProfile(
                 level->m_levelID.value(), level->m_levelVersion)) {
             this->applyProfileToUI(*cached);
+        } else {
+            this->fetchRemoteProfileIfNeeded();
         }
 
         return true;
+    }
+
+    void levelDownloadFinished(GJGameLevel* level) {
+        LevelInfoLayer::levelDownloadFinished(level);
+        this->fetchRemoteProfileIfNeeded();
+    }
+
+    void fetchRemoteProfileIfNeeded() {
+        if (!m_level || m_fields->m_fetchedRemote) {
+            return;
+        }
+        const int32_t levelId = m_level->m_levelID.value();
+        const int32_t levelVersion = m_level->m_levelVersion;
+        if (levelId <= 0) {
+            return;
+        }
+        if (gdpp::core::SessionManager::get().getCachedProfile(levelId, levelVersion).has_value()) {
+            return;
+        }
+        if (!gdpp::net::SupabaseClient::isConfigured()) {
+            return;
+        }
+
+        m_fields->m_fetchedRemote = true;
+        WeakRef<GDPPLevelInfoLayer> selfRef = this;
+        gdpp::net::SupabaseClient::fetchLevelProfile(
+            levelId,
+            levelVersion,
+            [selfRef](Result<std::optional<gdpp::core::LevelDifficultyProfile>> res) {
+                if (!res) return;
+                auto opt = std::move(res).unwrap();
+                if (!opt.has_value()) return;
+                gdpp::core::SessionManager::get().cacheProfile(*opt);
+                if (auto self = selfRef.lock()) {
+                    self->applyProfileToUI(*opt);
+                }
+            }
+        );
     }
 
     void onBack(CCObject* sender) {
@@ -215,10 +258,11 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
 
         const int32_t levelId = m_level->m_levelID.value();
         const int32_t levelVersion = m_level->m_levelVersion;
+        std::string levelName = m_level->m_levelName;
         WeakRef<GDPPLevelInfoLayer> selfRef = this;
 
         std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
-                     solverCfg, levelId, levelVersion]() mutable {
+                     solverCfg, levelId, levelVersion, levelName = std::move(levelName)]() mutable {
             gdpp::core::LevelData levelData;
             auto parseRes = levelData.parseDecompressed(decompressed);
 
@@ -258,8 +302,11 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             };
             auto profile = strain.computeProfile(std::move(winRes.actions), meta);
 
-            Loader::get()->queueInMainThread([selfRef, profile = std::move(profile)]() mutable {
+            Loader::get()->queueInMainThread([selfRef, levelName = std::move(levelName), profile = std::move(profile)]() mutable {
                 gdpp::core::SessionManager::get().cacheProfile(profile);
+                if (gdpp::net::SupabaseClient::isConfigured() && profile.levelId > 0) {
+                    gdpp::net::SupabaseClient::uploadLevelProfile(profile, levelName);
+                }
                 auto self = selfRef.lock();
                 if (!self) {
                     return;
@@ -301,11 +348,13 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
     }
 
     void onGDPPRanks(CCObject* /*sender*/) {
-        FLAlertLayer::create(
-            "GD-PP Rankings",
-            "Global Top Players Leaderboard, Argon v2 verified profiles, "
-            "and Top PP Plays will be connected in <cg>Phase 5</c>.",
-            "OK"
+        if (!m_level) {
+            gdpp::ui::LeaderboardPopup::createGlobal()->show();
+            return;
+        }
+        gdpp::ui::LeaderboardPopup::createForLevel(
+            m_level->m_levelID.value(),
+            m_level->m_levelName
         )->show();
     }
 };

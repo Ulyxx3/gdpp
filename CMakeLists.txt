@@ -59,10 +59,15 @@ if (GDPP_BUILD_MOD)
         src/bridge/EclipseBridge.cpp
         src/hooks/SafeNoclip.cpp
         src/hooks/LevelInfoHook.cpp
+        src/hooks/MenuHook.cpp
+        src/net/ArgonAuth.cpp
+        src/net/SupabaseClient.cpp
         src/ui/DifficultyGraphNode.cpp
         src/ui/LevelAnalysisPopup.cpp
         src/ui/PPHudLayer.cpp
         src/ui/RunResultsPopup.cpp
+        src/ui/LeaderboardPopup.cpp
+        src/ui/PlayerProfilePopup.cpp
     )
 
     target_include_directories(${PROJECT_NAME} PRIVATE src)
@@ -80,6 +85,7 @@ if (GDPP_BUILD_TESTS)
         tests/test_phase2_physics_solver.cpp
         tests/test_phase3_strain.cpp
         tests/test_phase4_pp.cpp
+        tests/test_phase5_ranking.cpp
     )
     target_include_directories(gdpp_tests PRIVATE src tests)
     target_link_libraries(gdpp_tests PRIVATE gdpp_core)

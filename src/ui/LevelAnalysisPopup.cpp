@@ -5,6 +5,7 @@
 #include "core/SessionManager.hpp"
 #include "core/StrainEngine.hpp"
 #include "core/WindowAnalyzer.hpp"
+#include "net/SupabaseClient.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/FLAlertLayer.hpp>
@@ -215,13 +216,15 @@ namespace gdpp::ui {
         auto cancelFlag = m_cancelFlag;
         const int32_t levelId = m_level->m_levelID.value();
         const int32_t levelVersion = m_level->m_levelVersion;
+        std::string levelName = m_level->m_levelName;
 
         geode::async::spawn(
             geode::utils::file::pick(
                 geode::utils::file::PickMode::OpenFile,
                 {Mod::get()->getSaveDir(), {std::move(filter)}}
             ),
-            [selfRef, cancelFlag, decompressed = std::move(decompressed), levelId, levelVersion](
+            [selfRef, cancelFlag, decompressed = std::move(decompressed), levelId, levelVersion,
+             levelName = std::move(levelName)](
                 geode::utils::file::PickResult res
             ) mutable {
                 if (!res) {
@@ -250,7 +253,8 @@ namespace gdpp::ui {
 
                 std::string jsonText = std::move(jsonRes).unwrap();
                 std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
-                             jsonText = std::move(jsonText), levelId, levelVersion]() mutable {
+                             jsonText = std::move(jsonText), levelId, levelVersion,
+                             levelName = std::move(levelName)]() mutable {
                     gdpp::core::LevelData levelData;
                     auto parseRes = levelData.parseDecompressed(decompressed);
                     if (!parseRes.ok) {
@@ -300,8 +304,12 @@ namespace gdpp::ui {
                     };
                     auto profile = strain.computeProfile(std::move(winRes.actions), meta);
 
-                    Loader::get()->queueInMainThread([selfRef, profile = std::move(profile)]() mutable {
+                    Loader::get()->queueInMainThread([selfRef, levelName = std::move(levelName),
+                                                      profile = std::move(profile)]() mutable {
                         gdpp::core::SessionManager::get().cacheProfile(profile);
+                        if (gdpp::net::SupabaseClient::isConfigured() && profile.levelId > 0) {
+                            gdpp::net::SupabaseClient::uploadLevelProfile(profile, levelName);
+                        }
                         if (auto self = selfRef.lock()) {
                             self->updateProfile(profile);
                             if (self->m_onProfileUpdated) {

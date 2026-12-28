@@ -39,9 +39,12 @@ namespace gdpp::ui {
 
     private:
         gdpp::core::LivePPRunState m_state;
+        std::string m_levelName;
+        cocos2d::CCLabelBMFont* m_submitStatusLabel = nullptr;
         ActionCallback m_onRetry;
         ActionCallback m_onExitLevel;
         bool m_actionTaken = false;
+        bool m_submitting = false;
     };
 
 } // namespace gdpp::ui

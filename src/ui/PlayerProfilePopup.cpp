@@ -1,0 +1,212 @@
+#include "PlayerProfilePopup.hpp"
+#include "ui/DifficultyGraphNode.hpp"
+
+#include <algorithm>
+#include <array>
+
+using namespace geode::prelude;
+
+namespace gdpp::ui {
+
+    PlayerProfilePopup* PlayerProfilePopup::create(int32_t accountId, std::string fallbackName) {
+        auto* ret = new PlayerProfilePopup();
+        if (ret && ret->init(accountId, std::move(fallbackName))) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool PlayerProfilePopup::init(int32_t accountId, std::string fallbackName) {
+        if (!Popup::init(388.f, 256.f)) {
+            return false;
+        }
+
+        m_accountId = accountId;
+        m_fallbackName = std::move(fallbackName);
+
+        std::string title = m_fallbackName.empty()
+            ? fmt::format("GD-PP Profile #{}", m_accountId)
+            : fmt::format("{} — GD-PP Profile", m_fallbackName);
+        this->setTitle(title);
+
+        auto size = m_mainLayer->getContentSize();
+
+        m_summaryLabel = CCLabelBMFont::create("Loading profile...", "goldFont.fnt");
+        m_summaryLabel->setScale(0.42f);
+        m_summaryLabel->setPosition({size.width * 0.5f, size.height - 42.f});
+        m_mainLayer->addChild(m_summaryLabel);
+
+        auto* headerBg = CCDrawNode::create();
+        headerBg->m_bUseArea = false;
+        std::array<CCPoint, 4> hdr = {
+            CCPoint{16.f, size.height - 68.f},
+            CCPoint{16.f, size.height - 54.f},
+            CCPoint{size.width - 26.f, size.height - 54.f},
+            CCPoint{size.width - 26.f, size.height - 68.f}
+        };
+        headerBg->drawPolygon(hdr.data(), hdr.size(), {0.07f, 0.09f, 0.14f, 0.85f}, 0.5f, {0.35f, 0.42f, 0.58f, 0.5f});
+        m_mainLayer->addChild(headerBg);
+
+        auto* colHdr = CCLabelBMFont::create("Top Plays   |   Level (Stars)   |   Raw PP   |   Weighted   |   Chokes / Miss", "chatFont.fnt");
+        colHdr->setScale(0.46f);
+        colHdr->setColor({185, 200, 225});
+        colHdr->setPosition({(size.width - 10.f) * 0.5f, size.height - 61.f});
+        m_mainLayer->addChild(colHdr);
+
+        const CCSize scrollSize{size.width - 42.f, size.height - 92.f};
+        m_scroll = ScrollLayer::create(scrollSize);
+        m_scroll->setPosition({16.f, 18.f});
+        m_mainLayer->addChild(m_scroll);
+
+        m_scrollbar = Scrollbar::create(m_scroll);
+        m_scrollbar->setAnchorPoint({0.5f, 0.f});
+        m_scrollbar->setPosition({size.width - 18.f, 18.f});
+        m_mainLayer->addChild(m_scrollbar);
+
+        m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
+        m_statusLabel->setScale(0.55f);
+        m_statusLabel->setColor({210, 215, 225});
+        m_statusLabel->setPosition({size.width * 0.5f, scrollSize.height * 0.5f + 18.f});
+        m_mainLayer->addChild(m_statusLabel);
+
+        this->loadProfile();
+        return true;
+    }
+
+    void PlayerProfilePopup::onExit() {
+        Popup::onExit();
+    }
+
+    void PlayerProfilePopup::loadProfile() {
+        if (!gdpp::net::SupabaseClient::isConfigured()) {
+            if (m_summaryLabel) m_summaryLabel->setString("Offline Mode");
+            if (m_statusLabel) m_statusLabel->setString("Set Supabase URL & Anon Key in mod settings.");
+            return;
+        }
+        if (m_accountId <= 0) {
+            if (m_summaryLabel) m_summaryLabel->setString("Not Logged In");
+            if (m_statusLabel) m_statusLabel->setString("Log into a Geometry Dash account to view your profile.");
+            return;
+        }
+
+        if (m_statusLabel) m_statusLabel->setString("Fetching top plays...");
+
+        WeakRef<PlayerProfilePopup> selfRef = this;
+        gdpp::net::SupabaseClient::fetchPlayerProfile(
+            m_accountId,
+            [selfRef](Result<gdpp::net::PlayerProfileResult> res) {
+                auto self = selfRef.lock();
+                if (!self) return;
+
+                if (!res) {
+                    if (self->m_summaryLabel) self->m_summaryLabel->setString("Failed to load profile");
+                    if (self->m_statusLabel) self->m_statusLabel->setString(res.unwrapErr().c_str());
+                    return;
+                }
+                self->populate(res.unwrap());
+            }
+        );
+    }
+
+    void PlayerProfilePopup::populate(gdpp::net::PlayerProfileResult const& data) {
+        auto const& p = data.profile;
+        this->setTitle(fmt::format("{} — GD-PP Profile", p.username.empty() ? fmt::format("#{}", m_accountId) : p.username));
+
+        if (m_summaryLabel) {
+            std::string rankStr = p.globalRank > 0 ? fmt::format("#{}", p.globalRank) : "Unranked";
+            m_summaryLabel->setString(fmt::format(
+                "Rank {}  |  {:.1f} PP  |  Plays: {}  |  Best: {:.1f} PP",
+                rankStr, p.totalPP, p.playCount, p.bestPlayPP
+            ).c_str());
+        }
+
+        if (!m_scroll) return;
+        auto* content = m_scroll->m_contentLayer;
+        content->removeAllChildren();
+
+        if (data.topPlays.empty()) {
+            if (m_statusLabel) m_statusLabel->setString("No ranked PP scores submitted yet.");
+            return;
+        }
+        if (m_statusLabel) m_statusLabel->setString("");
+
+        const float rowH = 26.f;
+        const float scrollW = m_scroll->getContentSize().width;
+        const float scrollH = m_scroll->getContentSize().height;
+        const float totalH = std::max(scrollH, static_cast<float>(data.topPlays.size()) * rowH + 4.f);
+        content->setContentSize({scrollW, totalH});
+
+        for (size_t i = 0; i < data.topPlays.size(); ++i) {
+            auto const& s = data.topPlays[i];
+            float y = totalH - (static_cast<float>(i) + 0.5f) * rowH - 2.f;
+
+            auto* rowBg = CCDrawNode::create();
+            rowBg->m_bUseArea = false;
+            std::array<CCPoint, 4> rect = {
+                CCPoint{2.f, y - rowH * 0.44f},
+                CCPoint{2.f, y + rowH * 0.44f},
+                CCPoint{scrollW - 2.f, y + rowH * 0.44f},
+                CCPoint{scrollW - 2.f, y - rowH * 0.44f}
+            };
+            ccColor4F bgCol = (i % 2 == 0)
+                ? ccColor4F{0.08f, 0.10f, 0.15f, 0.65f}
+                : ccColor4F{0.05f, 0.07f, 0.11f, 0.65f};
+            rowBg->drawPolygon(rect.data(), rect.size(), bgCol, 0.f, {0, 0, 0, 0});
+            content->addChild(rowBg);
+
+            auto* idxLbl = CCLabelBMFont::create(fmt::format("#{}", i + 1).c_str(), "chatFont.fnt");
+            idxLbl->setScale(0.48f);
+            idxLbl->setAnchorPoint({0.f, 0.5f});
+            idxLbl->setPosition({8.f, y});
+            idxLbl->setColor({180, 190, 210});
+            content->addChild(idxLbl);
+
+            std::string lvlName = s.levelName.empty() ? fmt::format("Level {}", s.levelId) : s.levelName;
+            if (lvlName.size() > 20) lvlName = lvlName.substr(0, 19) + "...";
+            auto* lvlLbl = CCLabelBMFont::create(lvlName.c_str(), "chatFont.fnt");
+            lvlLbl->setScale(0.50f);
+            lvlLbl->setAnchorPoint({0.f, 0.5f});
+            lvlLbl->setPosition({34.f, y + 4.f});
+            content->addChild(lvlLbl);
+
+            auto* starLbl = CCLabelBMFont::create(fmt::format("{:.1f}*", s.starRating).c_str(), "chatFont.fnt");
+            starLbl->setScale(0.42f);
+            starLbl->setAnchorPoint({0.f, 0.5f});
+            starLbl->setPosition({34.f, y - 5.f});
+            starLbl->setColor(DifficultyGraphNode::starRatingColor(s.starRating));
+            content->addChild(starLbl);
+
+            auto* ppLbl = CCLabelBMFont::create(
+                fmt::format("{:.1f} PP", s.earnedPP).c_str(), "goldFont.fnt"
+            );
+            ppLbl->setScale(0.32f);
+            ppLbl->setAnchorPoint({1.f, 0.5f});
+            ppLbl->setPosition({scrollW - 102.f, y});
+            content->addChild(ppLbl);
+
+            auto* wLbl = CCLabelBMFont::create(
+                fmt::format("({:.1f}w)", s.weightedPP).c_str(), "chatFont.fnt"
+            );
+            wLbl->setScale(0.44f);
+            wLbl->setAnchorPoint({1.f, 0.5f});
+            wLbl->setPosition({scrollW - 56.f, y});
+            wLbl->setColor({150, 225, 255});
+            content->addChild(wLbl);
+
+            auto* cmLbl = CCLabelBMFont::create(
+                fmt::format("{}/{} {:.1f}m", s.cleanChokes, s.totalChokes, s.noclipMisses).c_str(),
+                "chatFont.fnt"
+            );
+            cmLbl->setScale(0.40f);
+            cmLbl->setAnchorPoint({1.f, 0.5f});
+            cmLbl->setPosition({scrollW - 6.f, y});
+            cmLbl->setColor({205, 210, 222});
+            content->addChild(cmLbl);
+        }
+
+        m_scroll->moveToTop();
+    }
+
+} // namespace gdpp::ui

@@ -170,6 +170,7 @@ namespace gdpp::core {
         float totalPP = 0.f;
         int32_t globalRank = 0;
         int32_t playCount = 0;
+        float bestPlayPP = 0.f;
         std::string updatedAt;
     };
 
@@ -182,10 +183,11 @@ namespace gdpp::core {
         std::string levelName;
         float starRating = 0.f;
         float earnedPP = 0.f;
+        float weightedPP = 0.f;
         float maxPP = 0.f;
         uint32_t cleanChokes = 0;
         uint32_t totalChokes = 0;
-        uint32_t noclipMisses = 0;
+        float noclipMisses = 0.f;
         float progressPct = 0.f;
         std::string achievedAt;
     };

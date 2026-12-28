@@ -1,4 +1,7 @@
 #include "RunResultsPopup.hpp"
+#include "core/RankingMath.hpp"
+#include "net/ArgonAuth.hpp"
+#include "net/SupabaseClient.hpp"
 #include "ui/DifficultyGraphNode.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
@@ -41,10 +44,11 @@ namespace gdpp::ui {
         }
 
         m_state = std::move(state);
+        m_levelName = std::move(levelName);
         m_onRetry = std::move(onRetry);
         m_onExitLevel = std::move(onExitLevel);
 
-        this->setTitle(fmt::format("GD-PP Safe Mode: {}", levelName.empty() ? "Results" : levelName));
+        this->setTitle(fmt::format("GD-PP Safe Mode: {}", m_levelName.empty() ? "Results" : m_levelName));
 
         auto size = m_mainLayer->getContentSize();
         float stars = profile.has_value() ? profile->starRating : 0.f;
@@ -118,8 +122,14 @@ namespace gdpp::ui {
         auto* safeNote = CCLabelBMFont::create("Safe Mode active: 0 stars, orbs, or server progress awarded.", "chatFont.fnt");
         safeNote->setScale(0.46f);
         safeNote->setColor({185, 198, 215});
-        safeNote->setPosition({size.width * 0.5f, 51.f});
+        safeNote->setPosition({size.width * 0.5f, 52.f});
         m_mainLayer->addChild(safeNote);
+
+        m_submitStatusLabel = CCLabelBMFont::create("", "chatFont.fnt");
+        m_submitStatusLabel->setScale(0.48f);
+        m_submitStatusLabel->setColor({165, 225, 255});
+        m_submitStatusLabel->setPosition({size.width * 0.5f, 41.f});
+        m_mainLayer->addChild(m_submitStatusLabel);
 
         // Action buttons
         auto* btnMenu = CCMenu::create();
@@ -163,6 +173,9 @@ namespace gdpp::ui {
     }
 
     void RunResultsPopup::onSubmitPressed(CCObject* /*sender*/) {
+        if (m_submitting) {
+            return;
+        }
         if (!m_state.integrity.isRanked) {
             std::string reason = m_state.integrity.violations.empty()
                 ? "Run flagged as unranked."
@@ -174,16 +187,102 @@ namespace gdpp::ui {
             )->show();
             return;
         }
+        if (!gdpp::net::SupabaseClient::isConfigured()) {
+            FLAlertLayer::create(
+                "Offline Mode",
+                "Set <cy>Supabase URL</c> and <cy>Supabase Anon Key</c> in GD-PP mod settings to submit ranked scores.",
+                "OK"
+            )->show();
+            return;
+        }
 
-        FLAlertLayer::create(
-            "Submit Score",
-            fmt::format(
-                "Score <cg>{:.1f} PP</c> is eligible for ranked submission!\n\n"
-                "Argon v2 verification & Supabase Edge Function upload will be connected in <cj>Phase 5</c>.",
-                m_state.currentPP
-            ),
-            "OK"
-        )->show();
+        m_submitting = true;
+        if (m_submitStatusLabel) {
+            m_submitStatusLabel->setColor({165, 225, 255});
+            m_submitStatusLabel->setString("Authenticating via Argon...");
+        }
+
+        gdpp::core::ScoreSubmissionPayload payload{
+            .levelId = m_state.levelId,
+            .levelVersion = m_state.levelVersion,
+            .levelName = m_levelName,
+            .earnedPP = m_state.currentPP,
+            .maxPP = m_state.maxPossiblePP,
+            .cleanChokes = m_state.cleanChokes,
+            .totalChokes = m_state.totalChokes,
+            .noclipMisses = m_state.effectiveMisses,
+            .progressPct = m_state.progressPct,
+            .isRankedEligible = m_state.integrity.isRanked
+        };
+
+        WeakRef<RunResultsPopup> selfRef = this;
+        gdpp::net::ArgonAuth::requestToken([selfRef, payload = std::move(payload)](Result<std::string> tokenRes) mutable {
+            auto self = selfRef.lock();
+            if (!self) return;
+
+            if (!tokenRes) {
+                self->m_submitting = false;
+                if (self->m_submitStatusLabel) {
+                    self->m_submitStatusLabel->setColor({255, 130, 130});
+                    self->m_submitStatusLabel->setString("Argon auth failed");
+                }
+                FLAlertLayer::create("Argon Auth Required", tokenRes.unwrapErr(), "OK")->show();
+                return;
+            }
+
+            if (self->m_submitStatusLabel) {
+                self->m_submitStatusLabel->setString("Submitting score...");
+            }
+
+            gdpp::net::SupabaseClient::submitScore(
+                tokenRes.unwrap(),
+                payload,
+                [selfRef](Result<gdpp::net::ScoreSubmissionResult> subRes) {
+                    auto self2 = selfRef.lock();
+                    if (!self2) return;
+                    self2->m_submitting = false;
+
+                    if (!subRes) {
+                        if (self2->m_submitStatusLabel) {
+                            self2->m_submitStatusLabel->setColor({255, 130, 130});
+                            self2->m_submitStatusLabel->setString("Submission failed");
+                        }
+                        FLAlertLayer::create("Submit Failed", subRes.unwrapErr(), "OK")->show();
+                        return;
+                    }
+
+                    auto r = subRes.unwrap();
+                    if (r.isNewPB) {
+                        std::string msg = fmt::format(
+                            "New PB! +{:.1f} Total PP | Rank #{}",
+                            r.ppGain, r.globalRank
+                        );
+                        if (self2->m_submitStatusLabel) {
+                            self2->m_submitStatusLabel->setColor({110, 245, 145});
+                            self2->m_submitStatusLabel->setString(msg.c_str());
+                        }
+                        FLAlertLayer::create(
+                            "Score Submitted!",
+                            fmt::format(
+                                "<cg>New Personal Best!</c>\n"
+                                "Run PP: <cy>{:.1f}</c> (prev {:.1f})\n"
+                                "Total PP: <cg>{:.1f}</c> (+{:.1f})\n"
+                                "Global Rank: <cj>#{}</c>",
+                                r.earnedPP, r.previousBestPP, r.totalPP, r.ppGain, r.globalRank
+                            ),
+                            "OK"
+                        )->show();
+                    } else {
+                        if (self2->m_submitStatusLabel) {
+                            self2->m_submitStatusLabel->setColor({220, 225, 235});
+                            self2->m_submitStatusLabel->setString(
+                                fmt::format("Submitted (PB: {:.1f} PP)", r.previousBestPP).c_str()
+                            );
+                        }
+                    }
+                }
+            );
+        });
     }
 
     void RunResultsPopup::onExitLevelPressed(CCObject* sender) {

@@ -1,0 +1,143 @@
+#include "TestFramework.hpp"
+
+#include "core/RankingMath.hpp"
+
+#include <cmath>
+#include <limits>
+
+using namespace gdpp::core;
+
+GDPP_TEST(WeightedTotalPPMatchesOsuFormula) {
+    // Unsorted input scores: sorted should be [1000, 800, 500, 200]
+    std::vector<float> scores = {500.f, 1000.f, 200.f, 800.f};
+    float total = computeWeightedTotalPP(scores);
+
+    double expected =
+        1000.0 * std::pow(0.95, 0) +
+        800.0  * std::pow(0.95, 1) +
+        500.0  * std::pow(0.95, 2) +
+        200.0  * std::pow(0.95, 3);
+
+    EXPECT_NEAR(total, expected, 1e-2);
+    EXPECT_NEAR(computeWeightedContribution(1000.f, 0), 1000.f, 1e-3);
+    EXPECT_NEAR(computeWeightedContribution(800.f, 1), 760.f, 1e-3);
+    EXPECT_NEAR(computeWeightedContribution(500.f, 2), 451.25f, 1e-2);
+}
+
+GDPP_TEST(DeduplicateBestPerLevelKeepsHighestOnly) {
+    auto mkScore = [](int32_t levelId, std::string name, float pp) {
+        PlayerPPScore s;
+        s.levelId = levelId;
+        s.levelName = std::move(name);
+        s.earnedPP = pp;
+        return s;
+    };
+
+    std::vector<PlayerPPScore> raw = {
+        mkScore(10, "A", 200.f),
+        mkScore(10, "A", 350.f),
+        mkScore(10, "A", 180.f),
+        mkScore(20, "B", 500.f),
+        mkScore(30, "C", 100.f)
+    };
+
+    auto best = deduplicateBestPerLevel(raw);
+    EXPECT_EQ(best.size(), 3u);
+    EXPECT_EQ(best[0].levelId, 20);
+    EXPECT_NEAR(best[0].earnedPP, 500.f, 1e-3);
+    EXPECT_NEAR(best[0].weightedPP, 500.f, 1e-3);
+
+    EXPECT_EQ(best[1].levelId, 10);
+    EXPECT_NEAR(best[1].earnedPP, 350.f, 1e-3);
+    EXPECT_NEAR(best[1].weightedPP, 350.f * 0.95f, 1e-2);
+
+    EXPECT_EQ(best[2].levelId, 30);
+    EXPECT_NEAR(best[2].earnedPP, 100.f, 1e-3);
+    EXPECT_NEAR(best[2].weightedPP, 100.f * 0.95f * 0.95f, 1e-2);
+}
+
+GDPP_TEST(GlobalLeaderboardSortingAndCompetitionRanks) {
+    auto mkPlayer = [](int32_t id, std::string name, float total, float best) {
+        PlayerProfile p;
+        p.accountId = id;
+        p.username = std::move(name);
+        p.totalPP = total;
+        p.bestPlayPP = best;
+        return p;
+    };
+
+    std::vector<PlayerProfile> players = {
+        mkPlayer(5, "TieB", 800.f, 400.f),
+        mkPlayer(2, "Top", 1200.f, 600.f),
+        mkPlayer(3, "TieA", 800.f, 400.f),
+        mkPlayer(9, "Fourth", 500.f, 300.f)
+    };
+
+    sortAndRankGlobalLeaderboard(players);
+    EXPECT_EQ(players[0].accountId, 2);
+    EXPECT_EQ(players[0].globalRank, 1);
+
+    // SQL RANK() tie-breaking: account 3 before account 5, both rank #2, next is rank #4
+    EXPECT_EQ(players[1].accountId, 3);
+    EXPECT_EQ(players[1].globalRank, 2);
+    EXPECT_EQ(players[2].accountId, 5);
+    EXPECT_EQ(players[2].globalRank, 2);
+
+    EXPECT_EQ(players[3].accountId, 9);
+    EXPECT_EQ(players[3].globalRank, 4);
+}
+
+GDPP_TEST(ScorePayloadBoundaryValidation) {
+    ScoreSubmissionPayload valid{
+        .levelId = 123,
+        .levelVersion = 1,
+        .levelName = "Test",
+        .earnedPP = 240.f,
+        .maxPP = 300.f,
+        .cleanChokes = 2,
+        .totalChokes = 3,
+        .noclipMisses = 1.25f,
+        .progressPct = 100.f,
+        .isRankedEligible = true
+    };
+    EXPECT_TRUE(validateScorePayload(valid).valid);
+
+    auto unranked = valid;
+    unranked.isRankedEligible = false;
+    EXPECT_FALSE(validateScorePayload(unranked).valid);
+
+    auto overMax = valid;
+    overMax.earnedPP = 301.f;
+    EXPECT_FALSE(validateScorePayload(overMax).valid);
+
+    auto badChokes = valid;
+    badChokes.cleanChokes = 4;
+    badChokes.totalChokes = 3;
+    EXPECT_FALSE(validateScorePayload(badChokes).valid);
+
+    auto badPct = valid;
+    badPct.progressPct = 101.f;
+    EXPECT_FALSE(validateScorePayload(badPct).valid);
+
+    auto negMiss = valid;
+    negMiss.noclipMisses = -1.f;
+    EXPECT_FALSE(validateScorePayload(negMiss).valid);
+
+    auto badLevel = valid;
+    badLevel.levelId = 0;
+    EXPECT_FALSE(validateScorePayload(badLevel).valid);
+}
+
+GDPP_TEST(RankingMathEdgeCasesNoNaN) {
+    EXPECT_NEAR(computeWeightedTotalPP({}), 0.f, 1e-5);
+
+    std::vector<float> dirty = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -50.f,
+        100.f
+    };
+    float total = computeWeightedTotalPP(dirty);
+    EXPECT_TRUE(std::isfinite(total));
+    EXPECT_NEAR(total, 100.f, 1e-3);
+}
