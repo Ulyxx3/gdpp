@@ -209,10 +209,18 @@ namespace gdpp::ui {
             if (yt <= yMin + 0.3f) continue;
 
             float norm = std::clamp(samples[i] / normDenom, 0.f, 1.f);
-            m_drawNode->drawSolidRect(
-                {x0, yMin},
-                {x1, yt},
-                strainIntensityColor(norm, isFull ? 0.52f : 0.48f)
+            std::array<CCPoint, 4> bar = {
+                CCPoint{x0, yMin},
+                CCPoint{x0, yt},
+                CCPoint{x1, yt},
+                CCPoint{x1, yMin}
+            };
+            m_drawNode->drawPolygon(
+                bar.data(),
+                bar.size(),
+                strainIntensityColor(norm, isFull ? 0.52f : 0.48f),
+                0.f,
+                {0.f, 0.f, 0.f, 0.f}
             );
         }
 

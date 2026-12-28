@@ -356,7 +356,7 @@ namespace gdpp::ui {
                         self2->m_pendingTaskId = 0;
                         if (!out.ok) {
                             if (self2->m_statusLabel) self2->m_statusLabel->setString("");
-                            FLAlertLayer::create(out.title, out.error, "OK")->show();
+                            FLAlertLayer::create(out.title.c_str(), out.error, "OK")->show();
                             return;
                         }
                         gdpp::core::SessionManager::get().cacheProfile(out.profile);
