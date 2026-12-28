@@ -214,7 +214,7 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         session.resetAttempt(evaluateIntegrity(this));
     }
 
-    void levelComplete() override {
+    void levelComplete() {
         auto& session = gdpp::core::SessionManager::get();
         if (!session.isActive()) {
             return PlayLayer::levelComplete();
@@ -234,7 +234,7 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         showRunSummaryPopup(snapshot, session.levelName());
     }
 
-    void onQuit() override {
+    void onQuit() {
         auto& session = gdpp::core::SessionManager::get();
         if (session.isActive()) {
             this->m_isTestMode = m_fields->m_originalTestMode;

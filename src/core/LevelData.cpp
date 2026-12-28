@@ -71,8 +71,10 @@ namespace gdpp::core {
             return -1;
         }
 
+#ifdef GDPP_HAS_ZLIB
         constexpr std::string_view B64_URL_CHARS =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+#endif
 
         float speedEnumToMult(int32_t kA4) noexcept {
             switch (kA4) {
