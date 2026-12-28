@@ -1,0 +1,188 @@
+#include "SessionManager.hpp"
+
+#include <algorithm>
+
+namespace gdpp::core {
+
+    SessionManager& SessionManager::get() {
+        static SessionManager instance;
+        return instance;
+    }
+
+    void SessionManager::armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName) {
+        m_armed = true;
+        m_armedLevelId = levelId;
+        m_armedLevelVersion = levelVersion;
+        m_levelName = std::move(levelName);
+    }
+
+    void SessionManager::disarm() {
+        m_armed = false;
+        m_armedLevelId = 0;
+        m_armedLevelVersion = 0;
+    }
+
+    bool SessionManager::isArmedForLevel(int32_t levelId) const noexcept {
+        return m_armed && m_armedLevelId == levelId;
+    }
+
+    void SessionManager::beginSession(
+        int32_t levelId,
+        int32_t levelVersion,
+        std::optional<LevelDifficultyProfile> profile
+    ) {
+        m_armed = false;
+        m_profile = std::move(profile);
+
+        m_state = LivePPRunState{};
+        m_state.levelId = levelId;
+        m_state.levelVersion = levelVersion;
+        m_state.active = true;
+        m_state.completed = false;
+
+        if (m_profile.has_value()) {
+            m_state.maxPossiblePP = m_profile->maxPP;
+            populateSectionsFromProfile();
+        }
+
+        m_wouldDieTick = false;
+        m_deadLastTick = false;
+        m_lastCollision.reset();
+    }
+
+    void SessionManager::populateSectionsFromProfile() {
+        m_state.sections.clear();
+        if (!m_profile.has_value()) {
+            return;
+        }
+
+        if (!m_profile->chokePoints.empty()) {
+            m_state.sections.reserve(m_profile->chokePoints.size());
+            for (const auto& choke : m_profile->chokePoints) {
+                SectionRunState section;
+                section.sectionIndex = choke.id;
+                section.startX = choke.startX;
+                section.endX = choke.endX;
+                section.ppWeight = choke.ppWeight;
+                section.isChokePoint = true;
+                section.status = SectionStatus::Pending;
+                m_state.sections.push_back(section);
+            }
+            return;
+        }
+
+        if (!m_profile->curve.empty()) {
+            const float equalWeight = m_profile->maxPP / static_cast<float>(m_profile->curve.size());
+            m_state.sections.reserve(m_profile->curve.size());
+            for (uint32_t i = 0; i < static_cast<uint32_t>(m_profile->curve.size()); ++i) {
+                const auto& bucket = m_profile->curve[i];
+                SectionRunState section;
+                section.sectionIndex = i;
+                section.startX = bucket.startX;
+                section.endX = bucket.endX;
+                section.ppWeight = equalWeight;
+                section.isChokePoint = bucket.isChokePoint;
+                section.status = SectionStatus::Pending;
+                m_state.sections.push_back(section);
+            }
+        }
+    }
+
+    void SessionManager::resetAttempt(RunIntegrityStatus integrity) {
+        if (!m_state.active) {
+            return;
+        }
+
+        m_state.completed = false;
+        m_state.currentPP = 0.f;
+        m_state.earnedBasePP = 0.f;
+        m_state.progressPct = 0.f;
+        m_state.totalNoclipMisses = 0;
+        m_state.deadTicks = 0;
+        m_state.totalTicks = 0;
+        m_state.currentTick = 0;
+        m_state.integrity = std::move(integrity);
+
+        for (auto& section : m_state.sections) {
+            section.status = SectionStatus::Pending;
+            section.hitsInSection = 0;
+        }
+
+        m_wouldDieTick = false;
+        m_deadLastTick = false;
+        m_lastCollision.reset();
+    }
+
+    void SessionManager::onNoclipCollision(
+        float playerX,
+        uint32_t rawHalfTickProgress,
+        int32_t objectId
+    ) {
+        if (!m_state.active || m_state.completed) {
+            return;
+        }
+
+        m_wouldDieTick = true;
+        m_lastCollision = NoclipCollisionEvent{
+            .playerX = playerX,
+            .tick = halfTicksToTicks(rawHalfTickProgress),
+            .objectId = objectId
+        };
+    }
+
+    void SessionManager::onPhysicsTick(
+        float /*playerX*/,
+        float progressPct,
+        uint32_t rawHalfTickProgress
+    ) {
+        if (!m_state.active || m_state.completed) {
+            return;
+        }
+
+        m_state.currentTick = halfTicksToTicks(rawHalfTickProgress);
+        m_state.totalTicks++;
+        m_state.progressPct = std::clamp(progressPct, 0.f, 100.f);
+
+        if (m_wouldDieTick) {
+            m_state.deadTicks++;
+            if (!m_deadLastTick) {
+                m_state.totalNoclipMisses++;
+            }
+        }
+
+        m_deadLastTick = m_wouldDieTick;
+        m_wouldDieTick = false;
+    }
+
+    void SessionManager::markUnranked(std::string reason) {
+        if (!m_state.active) {
+            return;
+        }
+        m_state.integrity.addViolation(std::move(reason));
+    }
+
+    LivePPRunState SessionManager::completeRun() {
+        if (!m_state.active) {
+            return m_state;
+        }
+
+        m_state.completed = true;
+        m_state.progressPct = 100.f;
+        m_wouldDieTick = false;
+        m_deadLastTick = false;
+        return m_state;
+    }
+
+    void SessionManager::endSession() {
+        m_armed = false;
+        m_armedLevelId = 0;
+        m_armedLevelVersion = 0;
+        m_levelName.clear();
+        m_wouldDieTick = false;
+        m_deadLastTick = false;
+        m_lastCollision.reset();
+        m_profile.reset();
+        m_state = LivePPRunState{};
+    }
+
+} // namespace gdpp::core

@@ -1,0 +1,298 @@
+#include "bridge/EclipseBridge.hpp"
+#include "core/SessionManager.hpp"
+
+#include <Geode/binding/FLAlertLayer.hpp>
+#include <Geode/binding/GameStatsManager.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GJGameLevel.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+
+#include <algorithm>
+#include <sstream>
+
+using namespace geode::prelude;
+
+namespace {
+
+    constexpr int32_t GDPP_EARLY_HOOK_PRIORITY = -0x400000;
+    constexpr float TINT_FADE_DURATION = 0.35f;
+
+    gdpp::core::RunIntegrityStatus evaluateIntegrity(PlayLayer* pl) {
+        auto status = gdpp::bridge::EclipseBridge::checkRunIntegrity();
+        if (pl->m_isPracticeMode) {
+            status.addViolation("Practice mode active");
+        }
+        if (pl->m_startPosObject != nullptr) {
+            status.addViolation("Started from StartPos");
+        }
+        return status;
+    }
+
+    double computeActualProgress(GJBaseGameLayer* game) {
+        if (!game || !game->m_level) {
+            return 0.0;
+        }
+        double percent = 0.0;
+        if (game->m_level->m_timestamp > 0) {
+            percent = game->m_gameState.m_levelTime * gdpp::core::PHYSICS_TPS
+                / static_cast<double>(game->m_level->m_timestamp) * 100.0;
+        } else if (game->m_levelLength > 0.f && game->m_player1) {
+            percent = static_cast<double>(game->m_player1->getPositionX()) * 100.0
+                / static_cast<double>(game->m_levelLength);
+        }
+        return std::clamp(percent, 0.0, 100.0);
+    }
+
+    void showRunSummaryPopup(gdpp::core::LivePPRunState const& state, std::string const& levelName) {
+        std::ostringstream oss;
+        oss << "<cy>" << (levelName.empty() ? "Level" : levelName) << "</c>\n";
+        oss << (state.integrity.isRanked
+            ? "<cg>Status: RANKED (Safe Mode)</c>\n"
+            : "<cr>Status: UNRANKED (Safe Mode)</c>\n");
+        oss << "Noclip Misses: " << state.totalNoclipMisses << "\n";
+        oss << "Colliding Ticks: " << state.deadTicks << " / " << state.totalTicks << "\n";
+        oss << "Live PP: " << fmt::format("{:.1f} / {:.1f}", state.currentPP, state.maxPossiblePP)
+            << " <cj>(full scoring in Phase 4)</c>";
+
+        if (!state.integrity.violations.empty()) {
+            oss << "\n\n<cr>Integrity Flags:</c>";
+            for (const auto& v : state.integrity.violations) {
+                oss << "\n- " << v;
+            }
+        }
+
+        if (auto* popup = FLAlertLayer::create(
+            "GD-PP Safe Mode Summary",
+            oss.str(),
+            "OK"
+        )) {
+            popup->show();
+        }
+    }
+
+} // namespace
+
+class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
+    struct Fields {
+        std::uint32_t m_frozenJumps = 0;
+        std::uint32_t m_frozenAttempts = 0;
+        bool m_originalTestMode = false;
+        cocos2d::CCLayerColor* m_noclipTint = nullptr;
+        float m_tintTimer = 0.f;
+        bool m_tintActive = false;
+    };
+
+    static void onModify(auto& self) {
+        // Run before Eclipse's SAFE_HOOK_PRIORITY (0x500000) so GD-PP records collisions first.
+        (void) self.setHookPriority("PlayLayer::destroyPlayer", GDPP_EARLY_HOOK_PRIORITY);
+    }
+
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        auto* gsm = GameStatsManager::sharedState();
+        if (gsm) {
+            m_fields->m_frozenJumps = gsm->getStat("1");
+            m_fields->m_frozenAttempts = gsm->getStat("2");
+        }
+
+        if (!PlayLayer::init(level, dontCreateObjects)) {
+            return false;
+        }
+
+        if (!level) {
+            return true;
+        }
+
+        auto& session = gdpp::core::SessionManager::get();
+        int32_t levelId = level->m_levelID.value();
+        if (!session.isArmedForLevel(levelId)) {
+            return true;
+        }
+
+        m_fields->m_originalTestMode = this->m_isTestMode;
+        this->m_isTestMode = true;
+
+        gdpp::bridge::EclipseBridge::beginPPRunSync();
+
+        session.beginSession(levelId, level->m_levelVersion);
+        session.resetAttempt(evaluateIntegrity(this));
+
+        if (Mod::get()->getSettingValue<bool>("noclip-tint") && m_uiLayer) {
+            auto* tint = cocos2d::CCLayerColor::create(cocos2d::ccColor4B{255, 40, 40, 0});
+            tint->setZOrder(950);
+            tint->setID("gdpp-noclip-tint"_spr);
+            m_uiLayer->addChild(tint);
+            m_fields->m_noclipTint = tint;
+        }
+
+        log::info("GD-PP Safe-Noclip active for level {} (v{})", levelId, level->m_levelVersion);
+        return true;
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) override {
+        if (object == m_anticheatSpike) {
+            return PlayLayer::destroyPlayer(player, object);
+        }
+
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isActive()) {
+            return PlayLayer::destroyPlayer(player, object);
+        }
+
+        // Enforce strict Safe Mode on every intercepted collision.
+        this->m_isTestMode = true;
+        if (auto* gsm = GameStatsManager::sharedState()) {
+            gsm->setStat("1", m_fields->m_frozenJumps);
+            gsm->setStat("2", m_fields->m_frozenAttempts);
+        }
+
+        if (player == m_player1 || player == m_player2) {
+            int32_t objId = object ? static_cast<int32_t>(object->m_objectID) : -1;
+            float px = player ? player->getPositionX() : 0.f;
+            session.onNoclipCollision(px, m_gameState.m_currentProgress, objId);
+
+            if (m_fields->m_noclipTint) {
+                m_fields->m_tintTimer = 0.f;
+                m_fields->m_tintActive = true;
+            }
+            return;
+        }
+
+        PlayLayer::destroyPlayer(player, object);
+    }
+
+    void postUpdate(float dt) override {
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isActive()) {
+            this->m_isTestMode = true;
+
+            if (m_fields->m_tintActive && m_fields->m_noclipTint) {
+                m_fields->m_tintTimer += dt;
+                float progress = m_fields->m_tintTimer / TINT_FADE_DURATION;
+                if (progress >= 1.f) {
+                    m_fields->m_noclipTint->setOpacity(0);
+                    m_fields->m_tintActive = false;
+                } else {
+                    float maxPct = std::clamp(
+                        static_cast<float>(Mod::get()->getSettingValue<double>("noclip-tint-opacity")),
+                        0.f,
+                        100.f
+                    );
+                    float maxAlpha = 255.f * (maxPct / 100.f);
+                    m_fields->m_noclipTint->setOpacity(static_cast<GLubyte>(maxAlpha * (1.f - progress)));
+                }
+            }
+        }
+
+        PlayLayer::postUpdate(dt);
+    }
+
+    void resetLevel() override {
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isActive() && m_level && m_level->m_attempts > 0) {
+            m_level->m_attempts = m_level->m_attempts - 1;
+        }
+
+        PlayLayer::resetLevel();
+
+        if (!session.isActive()) {
+            return;
+        }
+
+        this->m_isTestMode = true;
+        if (auto* gsm = GameStatsManager::sharedState()) {
+            gsm->setStat("1", m_fields->m_frozenJumps);
+            gsm->setStat("2", m_fields->m_frozenAttempts);
+        }
+
+        m_fields->m_tintTimer = 0.f;
+        m_fields->m_tintActive = false;
+        if (m_fields->m_noclipTint) {
+            m_fields->m_noclipTint->setOpacity(0);
+        }
+
+        session.resetAttempt(evaluateIntegrity(this));
+    }
+
+    void levelComplete() override {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isActive()) {
+            return PlayLayer::levelComplete();
+        }
+
+        // Strict Safe Mode: keep m_isTestMode true so GD awards zero stars/orbs/submissions.
+        this->m_isTestMode = true;
+        auto snapshot = session.completeRun();
+        if (auto* gsm = GameStatsManager::sharedState()) {
+            gsm->setStat("1", m_fields->m_frozenJumps);
+            gsm->setStat("2", m_fields->m_frozenAttempts);
+        }
+
+        PlayLayer::levelComplete();
+        this->m_isTestMode = true;
+
+        showRunSummaryPopup(snapshot, session.levelName());
+    }
+
+    void onQuit() override {
+        auto& session = gdpp::core::SessionManager::get();
+        if (session.isActive()) {
+            this->m_isTestMode = m_fields->m_originalTestMode;
+            gdpp::bridge::EclipseBridge::endPPRunSync();
+            session.endSession();
+        }
+        PlayLayer::onQuit();
+    }
+};
+
+class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
+    void tickGDPP() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isActive()) {
+            return;
+        }
+
+        auto* pl = typeinfo_cast<PlayLayer*>(this);
+        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
+            return;
+        }
+
+        if (pl->m_isPracticeMode && session.state().integrity.isRanked) {
+            session.markUnranked("Practice mode active");
+        }
+
+        float px = m_player1 ? m_player1->getPositionX() : 0.f;
+        float progressPct = static_cast<float>(computeActualProgress(this));
+        session.onPhysicsTick(px, progressPct, m_gameState.m_currentProgress);
+    }
+
+#ifndef GEODE_IS_MACOS
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        this->tickGDPP();
+    }
+#else
+    void processQueuedButtons(float dt, bool clearInputQueue) {
+        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
+        this->tickGDPP();
+    }
+#endif
+};
+
+class $modify(GDPPSafeNoclipLevel, GJGameLevel) {
+    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
+        if (gdpp::core::SessionManager::get().isSafeModeEnforced()) {
+            return;
+        }
+        GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
+    }
+};
+
+class $modify(GDPPSafeNoclipPlayer, PlayerObject) {
+    void incrementJumps() {
+        if (gdpp::core::SessionManager::get().isSafeModeEnforced()) {
+            return;
+        }
+        PlayerObject::incrementJumps();
+    }
+};

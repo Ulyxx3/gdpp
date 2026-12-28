@@ -1,0 +1,84 @@
+cmake_minimum_required(VERSION 3.21)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if ("${CMAKE_SYSTEM_NAME}" STREQUAL "iOS" OR IOS)
+    set(IOS TRUE)
+    set(CMAKE_OSX_ARCHITECTURES "arm64")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0")
+    add_definitions(-DGLES_SILENCE_DEPRECATION)
+elseif (APPLE)
+    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
+endif()
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+project(GDPP VERSION 0.1.0 LANGUAGES CXX)
+
+if (DEFINED ENV{GEODE_SDK})
+    set(GDPP_BUILD_MOD_DEFAULT ON)
+else()
+    set(GDPP_BUILD_MOD_DEFAULT OFF)
+endif()
+
+option(GDPP_BUILD_MOD "Build the Geode mod shared library" ${GDPP_BUILD_MOD_DEFAULT})
+option(GDPP_BUILD_TESTS "Build native C++23 unit tests for gdpp_core" ON)
+
+# Pure C++23 core library (no Geode/Cocos dependencies)
+file(GLOB_RECURSE GDPP_CORE_SOURCES CONFIGURE_DEPENDS src/core/*.cpp)
+add_library(gdpp_core STATIC ${GDPP_CORE_SOURCES})
+target_include_directories(gdpp_core PUBLIC src)
+set_target_properties(gdpp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+find_package(ZLIB QUIET)
+if (ZLIB_FOUND)
+    message(STATUS "Found ZLIB: enabling gzip/zlib m_levelString decompression in gdpp_core")
+    target_link_libraries(gdpp_core PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(gdpp_core PUBLIC GDPP_HAS_ZLIB=1)
+else()
+    message(STATUS "ZLIB not found: gdpp_core will rely on parseDecompressed() fallback")
+endif()
+
+if (MSVC)
+    target_compile_options(gdpp_core PRIVATE /W4)
+else()
+    target_compile_options(gdpp_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Geode mod target
+if (GDPP_BUILD_MOD)
+    if (NOT DEFINED ENV{GEODE_SDK})
+        message(FATAL_ERROR "Unable to find Geode SDK! Define GEODE_SDK or set -DGDPP_BUILD_MOD=OFF.")
+    endif()
+    message(STATUS "Found Geode SDK: $ENV{GEODE_SDK}")
+    add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+
+    add_library(${PROJECT_NAME} SHARED
+        src/main.cpp
+        src/bridge/EclipseBridge.cpp
+        src/hooks/SafeNoclip.cpp
+        src/hooks/LevelInfoHook.cpp
+    )
+
+    target_include_directories(${PROJECT_NAME} PRIVATE src)
+    target_link_libraries(${PROJECT_NAME} PRIVATE gdpp_core)
+
+    setup_geode_mod(${PROJECT_NAME})
+endif()
+
+# Native unit tests (runs without Geode SDK or Geometry Dash)
+if (GDPP_BUILD_TESTS)
+    enable_testing()
+    add_executable(gdpp_tests
+        tests/test_main.cpp
+        tests/test_phase1_session.cpp
+        tests/test_phase2_physics_solver.cpp
+    )
+    target_include_directories(gdpp_tests PRIVATE src tests)
+    target_link_libraries(gdpp_tests PRIVATE gdpp_core)
+    if (MSVC)
+        target_compile_options(gdpp_tests PRIVATE /W4)
+    else()
+        target_compile_options(gdpp_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME gdpp_unit_tests COMMAND gdpp_tests)
+endif()

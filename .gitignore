@@ -1,0 +1,46 @@
+# Build artifacts (CMake / C++ / Geode)
+build/
+build-*/
+cmake-build-*/
+out/
+*.geode
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.sym
+*.dSYM/
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+Testing/
+.cache/
+
+# Local reference repo (separate git repository)
+eclipse_ulyx/
+
+# Supabase local CLI state & secrets
+supabase/.temp/
+supabase/.branches/
+.env
+.env.*
+!.env.example
+
+# IDE / Editor
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*.swo
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db

@@ -1,0 +1,72 @@
+{
+    "geode": "6.0.0",
+    "gd": {
+        "win": "2.2091",
+        "mac": "2.2091",
+        "android": "2.2091",
+        "ios": "2.2091"
+    },
+    "version": "v0.1.0",
+    "id": "ulyxx3.gdpp",
+    "name": "GD-PP",
+    "developers": ["Ulyxx3"],
+    "description": "osu!-style Star Rating, Difficulty Curve, Safe-Noclip PP & Global Rankings for Geometry Dash.",
+    "links": {
+        "source": "https://github.com/Ulyxx3/gdpp"
+    },
+    "tags": ["gameplay", "utility", "interface", "online"],
+    "dependencies": {
+        "ulyxx3.eclipse-ulyx": {
+            "version": ">=1.0.0",
+            "required": false
+        },
+        "dankmeme.argon": {
+            "version": ">=2.0.0",
+            "required": false
+        }
+    },
+    "settings": {
+        "supabase-url": {
+            "name": "Supabase URL",
+            "description": "Base URL of the GD-PP Supabase project (leave empty to use offline mode).",
+            "type": "string",
+            "default": ""
+        },
+        "supabase-anon-key": {
+            "name": "Supabase Anon Key",
+            "description": "Public anonymous API key for Supabase (never put a service_role key here).",
+            "type": "string",
+            "default": ""
+        },
+        "max-sustained-cps": {
+            "name": "Max Sustained CPS",
+            "description": "Human playability ceiling for sustained clicks per second (0.5s window).",
+            "type": "float",
+            "default": 12.0,
+            "min": 4.0,
+            "max": 30.0
+        },
+        "max-burst-cps": {
+            "name": "Max Burst CPS",
+            "description": "Human playability ceiling for burst clicks per second (0.15s window).",
+            "type": "float",
+            "default": 16.0,
+            "min": 6.0,
+            "max": 40.0
+        },
+        "noclip-tint": {
+            "name": "Noclip Hit Tint",
+            "description": "Flash a subtle red overlay when triggering a noclip death in PP Mode.",
+            "type": "bool",
+            "default": true
+        },
+        "noclip-tint-opacity": {
+            "name": "Noclip Tint Opacity",
+            "description": "Maximum opacity percentage for the noclip hit tint overlay.",
+            "type": "float",
+            "default": 45.0,
+            "min": 0.0,
+            "max": 100.0
+        }
+    }
+}

@@ -1,0 +1,80 @@
+#pragma once
+
+#include "Types.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace gdpp::core {
+
+    /// @brief Tracks Safe-Noclip PP Mode session lifecycle, collision rising-edges, and run integrity.
+    /// Pure C++23 with no Geode/Cocos dependencies so it can be unit tested natively.
+    class SessionManager {
+    public:
+        static SessionManager& get();
+
+        SessionManager() = default;
+
+        /// @brief Arms PP Mode for the next PlayLayer::init matching `levelId`.
+        void armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName = {});
+
+        /// @brief Clears any armed request without affecting an active session.
+        void disarm();
+
+        /// @brief Returns true if PP Mode was armed for `levelId`.
+        [[nodiscard]] bool isArmedForLevel(int32_t levelId) const noexcept;
+
+        /// @brief Starts an active Safe-Noclip PP session for the given level.
+        void beginSession(
+            int32_t levelId,
+            int32_t levelVersion,
+            std::optional<LevelDifficultyProfile> profile = std::nullopt
+        );
+
+        /// @brief Resets per-attempt counters and rising-edge tracking while keeping Safe Mode enforced.
+        void resetAttempt(RunIntegrityStatus integrity = {});
+
+        /// @brief Records a suppressed `destroyPlayer` collision during the current physics tick.
+        void onNoclipCollision(float playerX, uint32_t rawHalfTickProgress, int32_t objectId = -1);
+
+        /// @brief Advances collision/progress tracking once per physics tick (mirrors eclipse_ulyx Noclip).
+        void onPhysicsTick(float playerX, float progressPct, uint32_t rawHalfTickProgress);
+
+        /// @brief Flags the current attempt as unranked with a human-readable violation reason.
+        void markUnranked(std::string reason);
+
+        /// @brief Finalizes the active run on level completion and returns a state snapshot.
+        LivePPRunState completeRun();
+
+        /// @brief Tears down the active PP session and disarms any pending launch.
+        void endSession();
+
+        [[nodiscard]] bool isActive() const noexcept { return m_state.active; }
+        [[nodiscard]] bool isSafeModeEnforced() const noexcept { return m_state.active; }
+        [[nodiscard]] const LivePPRunState& state() const noexcept { return m_state; }
+        [[nodiscard]] const std::string& levelName() const noexcept { return m_levelName; }
+        [[nodiscard]] const std::optional<NoclipCollisionEvent>& lastCollision() const noexcept {
+            return m_lastCollision;
+        }
+        [[nodiscard]] const std::optional<LevelDifficultyProfile>& activeProfile() const noexcept {
+            return m_profile;
+        }
+
+    private:
+        void populateSectionsFromProfile();
+
+        bool m_armed = false;
+        int32_t m_armedLevelId = 0;
+        int32_t m_armedLevelVersion = 0;
+        std::string m_levelName;
+
+        bool m_wouldDieTick = false;
+        bool m_deadLastTick = false;
+
+        std::optional<NoclipCollisionEvent> m_lastCollision;
+        std::optional<LevelDifficultyProfile> m_profile;
+        LivePPRunState m_state;
+    };
+
+} // namespace gdpp::core

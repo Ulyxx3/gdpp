@@ -1,0 +1,157 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gdpp::core {
+
+    constexpr double PHYSICS_TPS = 240.0;
+    constexpr double HALF_TICK_TPS = 480.0;
+
+    /// @brief Converts GD 2.208+ `m_gameState.m_currentProgress` (480 half-ticks/s) to 240 TPS ticks.
+    [[nodiscard]] constexpr uint32_t halfTicksToTicks(uint32_t rawHalfTickProgress) noexcept {
+        return rawHalfTickProgress / 2u;
+    }
+
+    enum class PlayerMode : uint8_t {
+        Cube,
+        Ship,
+        Ball,
+        UFO,
+        Wave,
+        Robot,
+        Spider,
+        Swing
+    };
+
+    struct TickInput {
+        uint32_t tick = 0;
+        bool isPress = false;
+        bool isPlayer2 = false;
+    };
+
+    struct ActionWindow {
+        uint32_t tick = 0;
+        float xPos = 0.f;
+        bool isPress = false;
+        uint16_t windowTicks = 0;
+        float windowMs = 0.f;
+        float localCps = 0.f;
+        PlayerMode mode = PlayerMode::Cube;
+        float speedMult = 1.f;
+        bool isTransition = false;
+        float strainValue = 0.f;
+    };
+
+    struct StrainBucket {
+        float progressPct = 0.f;
+        float startX = 0.f;
+        float endX = 0.f;
+        float strain = 0.f;
+        float peakCps = 0.f;
+        uint16_t minWindowTicks = 0;
+        bool isChokePoint = false;
+    };
+
+    struct ChokePoint {
+        uint32_t id = 0;
+        float startX = 0.f;
+        float endX = 0.f;
+        float peakX = 0.f;
+        float progressPct = 0.f;
+        float peakStrain = 0.f;
+        uint16_t minWindowTicks = 0;
+        float ppWeight = 0.f;
+    };
+
+    struct LevelDifficultyProfile {
+        int32_t levelId = 0;
+        int32_t levelVersion = 0;
+        uint32_t schemaVersion = 1;
+        float starRating = 0.f;
+        float maxPP = 0.f;
+        bool usedMacroFallback = false;
+        bool inhumanFlag = false;
+        std::string solverConfidence = "none";
+        std::vector<StrainBucket> curve;
+        std::vector<ChokePoint> chokePoints;
+    };
+
+    enum class SectionStatus : uint8_t {
+        Pending,
+        Clean,
+        Failed
+    };
+
+    struct SectionRunState {
+        uint32_t sectionIndex = 0;
+        float startX = 0.f;
+        float endX = 0.f;
+        float ppWeight = 0.f;
+        bool isChokePoint = false;
+        SectionStatus status = SectionStatus::Pending;
+        uint32_t hitsInSection = 0;
+    };
+
+    struct RunIntegrityStatus {
+        bool isRanked = true;
+        std::vector<std::string> violations;
+
+        void addViolation(std::string reason) {
+            isRanked = false;
+            violations.push_back(std::move(reason));
+        }
+    };
+
+    struct NoclipCollisionEvent {
+        float playerX = 0.f;
+        uint32_t tick = 0;
+        int32_t objectId = -1;
+    };
+
+    struct LivePPRunState {
+        int32_t levelId = 0;
+        int32_t levelVersion = 0;
+        bool active = false;
+        bool completed = false;
+        float currentPP = 0.f;
+        float earnedBasePP = 0.f;
+        float maxPossiblePP = 0.f;
+        float progressPct = 0.f;
+        uint32_t totalNoclipMisses = 0;
+        uint32_t deadTicks = 0;
+        uint32_t totalTicks = 0;
+        uint32_t currentTick = 0;
+        RunIntegrityStatus integrity;
+        std::vector<SectionRunState> sections;
+    };
+
+    // V1 Player Profiles & Global Leaderboard types
+    struct PlayerProfile {
+        int32_t accountId = 0;
+        std::string username;
+        float totalPP = 0.f;
+        int32_t globalRank = 0;
+        int32_t playCount = 0;
+        std::string updatedAt;
+    };
+
+    struct PlayerPPScore {
+        std::string id;
+        int32_t playerAccountId = 0;
+        std::string playerName;
+        int32_t levelId = 0;
+        int32_t levelVersion = 0;
+        std::string levelName;
+        float starRating = 0.f;
+        float earnedPP = 0.f;
+        float maxPP = 0.f;
+        uint32_t cleanChokes = 0;
+        uint32_t totalChokes = 0;
+        uint32_t noclipMisses = 0;
+        float progressPct = 0.f;
+        std::string achievedAt;
+    };
+
+} // namespace gdpp::core
