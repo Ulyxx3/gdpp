@@ -172,11 +172,11 @@ namespace gdpp::ui {
         m_statusLabel->setString("");
     }
 
-    void LevelAnalysisPopup::onClose(CCObject* sender) {
+    void LevelAnalysisPopup::onExit() {
         if (m_cancelFlag) {
             m_cancelFlag->store(true, std::memory_order_relaxed);
         }
-        Popup::onClose(sender);
+        Popup::onExit();
     }
 
     void LevelAnalysisPopup::onRescanPressed(CCObject* /*sender*/) {
@@ -234,7 +234,11 @@ namespace gdpp::ui {
                 auto path = std::move(pathOpt).value();
                 auto jsonRes = geode::utils::file::readString(path);
                 if (!jsonRes) {
-                    FLAlertLayer::create("Load Replay Failed", jsonRes.unwrapErr(), "OK")->show();
+                    FLAlertLayer::create(
+                        "Load Replay Failed",
+                        fmt::format("{}", jsonRes.unwrapErr()),
+                        "OK"
+                    )->show();
                     return;
                 }
 
@@ -310,7 +314,7 @@ namespace gdpp::ui {
         );
     }
 
-    void onPlayPPPressed(CCObject* sender) {
+    void LevelAnalysisPopup::onPlayPPPressed(CCObject* sender) {
         auto cb = m_onPlayPP;
         this->onClose(sender);
         if (cb) {

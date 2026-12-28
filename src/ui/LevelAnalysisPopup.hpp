@@ -37,7 +37,7 @@ namespace gdpp::ui {
             ActionCallback onPlayPP
         );
 
-        void onClose(cocos2d::CCObject* sender) override;
+        void onExit() override;
         void onRescanPressed(cocos2d::CCObject* sender);
         void onLoadReplayPressed(cocos2d::CCObject* sender);
         void onPlayPPPressed(cocos2d::CCObject* sender);
