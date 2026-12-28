@@ -62,7 +62,7 @@ if (GDPP_BUILD_MOD)
     )
 
     target_include_directories(${PROJECT_NAME} PRIVATE src)
-    target_link_libraries(${PROJECT_NAME} PRIVATE gdpp_core)
+    target_link_libraries(${PROJECT_NAME} gdpp_core)
 
     setup_geode_mod(${PROJECT_NAME})
 endif()
