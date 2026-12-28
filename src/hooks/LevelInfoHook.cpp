@@ -1,7 +1,10 @@
 #include "core/LevelData.hpp"
 #include "core/PathProvider.hpp"
 #include "core/SessionManager.hpp"
+#include "core/StrainEngine.hpp"
 #include "core/WindowAnalyzer.hpp"
+#include "ui/DifficultyGraphNode.hpp"
+#include "ui/LevelAnalysisPopup.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/FLAlertLayer.hpp>
@@ -18,7 +21,9 @@ using namespace geode::prelude;
 class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
     struct Fields {
         cocos2d::CCLabelBMFont* m_ratingBadge = nullptr;
+        gdpp::ui::DifficultyGraphNode* m_miniGraph = nullptr;
         cocos2d::CCMenu* m_gdppMenu = nullptr;
+        WeakRef<gdpp::ui::LevelAnalysisPopup> m_openPopup;
         std::shared_ptr<std::atomic<bool>> m_cancelFlag;
         bool m_scanning = false;
     };
@@ -26,6 +31,21 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
     ~GDPPLevelInfoLayer() {
         if (m_fields->m_cancelFlag) {
             m_fields->m_cancelFlag->store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void applyProfileToUI(gdpp::core::LevelDifficultyProfile const& profile) {
+        if (m_fields->m_ratingBadge) {
+            m_fields->m_ratingBadge->setString(
+                fmt::format("{:.1f}* | {:.0f} PP", profile.starRating, profile.maxPP).c_str()
+            );
+            m_fields->m_ratingBadge->setColor(gdpp::ui::DifficultyGraphNode::starRatingColor(profile.starRating));
+        }
+        if (m_fields->m_miniGraph) {
+            m_fields->m_miniGraph->setProfile(profile);
+        }
+        if (auto popup = m_fields->m_openPopup.lock()) {
+            popup->updateProfile(profile);
         }
     }
 
@@ -42,52 +62,75 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
 
         auto* menu = CCMenu::create();
         menu->setID("gdpp-menu"_spr);
-        menu->setPosition({winSize.width - 68.f, winSize.height - 92.f});
-        menu->setContentSize({120.f, 120.f});
+        menu->setPosition({winSize.width - 66.f, winSize.height - 96.f});
+        menu->setContentSize({110.f, 150.f});
 
-        // Placeholder Star Rating badge (auto-populated from Supabase in Phase 5)
+        // Clickable Star Rating + Max PP badge (opens LevelAnalysisPopup)
         auto* badge = CCLabelBMFont::create("-- * | Unscanned", "goldFont.fnt");
         badge->setID("gdpp-star-badge"_spr);
         badge->setScale(0.42f);
-        badge->setPosition({0.f, 44.f});
-        menu->addChild(badge);
+        auto* badgeBtn = CCMenuItemSpriteExtra::create(
+            badge,
+            this,
+            menu_selector(GDPPLevelInfoLayer::onGDPPOpenAnalysis)
+        );
+        badgeBtn->setPosition({0.f, 60.f});
+        menu->addChild(badgeBtn);
         m_fields->m_ratingBadge = badge;
 
-        // "Scan" button — runs async LevelData -> BeamSearchSolver -> WindowAnalyzer pipeline
-        auto* scanSpr = ButtonSprite::create("Scan", 68, true, "bigFont.fnt", "GJ_button_05.png", 24.f, 0.5f);
+        // Clickable compact Difficulty Curve preview (also opens LevelAnalysisPopup)
+        auto* miniGraph = gdpp::ui::DifficultyGraphNode::create({94.f, 28.f}, gdpp::ui::GraphStyle::Compact);
+        miniGraph->setID("gdpp-mini-graph"_spr);
+        auto* graphBtn = CCMenuItemSpriteExtra::create(
+            miniGraph,
+            this,
+            menu_selector(GDPPLevelInfoLayer::onGDPPOpenAnalysis)
+        );
+        graphBtn->setPosition({0.f, 36.f});
+        menu->addChild(graphBtn);
+        m_fields->m_miniGraph = miniGraph;
+
+        // "Scan" button — runs async LevelData -> BeamSearchSolver -> WindowAnalyzer -> StrainEngine
+        auto* scanSpr = ButtonSprite::create("Scan", 68, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.45f);
         auto* scanBtn = CCMenuItemSpriteExtra::create(
             scanSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPScan)
         );
         scanBtn->setID("gdpp-scan-btn"_spr);
-        scanBtn->setPosition({0.f, 20.f});
+        scanBtn->setPosition({0.f, 6.f});
         menu->addChild(scanBtn);
 
         // "Play PP" button (arms hardened Safe-Noclip PP Mode and launches the level)
-        auto* playSpr = ButtonSprite::create("Play PP", 68, true, "bigFont.fnt", "GJ_button_01.png", 24.f, 0.5f);
+        auto* playSpr = ButtonSprite::create("Play PP", 68, true, "bigFont.fnt", "GJ_button_01.png", 22.f, 0.45f);
         auto* playBtn = CCMenuItemSpriteExtra::create(
             playSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPPlay)
         );
         playBtn->setID("gdpp-play-btn"_spr);
-        playBtn->setPosition({0.f, -8.f});
+        playBtn->setPosition({0.f, -20.f});
         menu->addChild(playBtn);
 
         // "Ranks" button (opens Global Leaderboard & Profile popup in Phase 5)
-        auto* ranksSpr = ButtonSprite::create("Ranks", 68, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.5f);
+        auto* ranksSpr = ButtonSprite::create("Ranks", 68, true, "bigFont.fnt", "GJ_button_04.png", 22.f, 0.45f);
         auto* ranksBtn = CCMenuItemSpriteExtra::create(
             ranksSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPRanks)
         );
         ranksBtn->setID("gdpp-ranks-btn"_spr);
-        ranksBtn->setPosition({0.f, -36.f});
+        ranksBtn->setPosition({0.f, -46.f});
         menu->addChild(ranksBtn);
 
         this->addChild(menu, 20);
         m_fields->m_gdppMenu = menu;
+
+        // Immediately hydrate from in-memory session cache if already scanned
+        if (auto cached = gdpp::core::SessionManager::get().getCachedProfile(
+                level->m_levelID.value(), level->m_levelVersion)) {
+            this->applyProfileToUI(*cached);
+        }
 
         return true;
     }
@@ -97,6 +140,38 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             m_fields->m_cancelFlag->store(true, std::memory_order_relaxed);
         }
         LevelInfoLayer::onBack(sender);
+    }
+
+    void onGDPPOpenAnalysis(CCObject* /*sender*/) {
+        if (!m_level) {
+            return;
+        }
+        auto cached = gdpp::core::SessionManager::get().getCachedProfile(
+            m_level->m_levelID.value(), m_level->m_levelVersion
+        );
+        WeakRef<GDPPLevelInfoLayer> selfRef = this;
+
+        auto* popup = gdpp::ui::LevelAnalysisPopup::create(
+            m_level,
+            std::move(cached),
+            [selfRef]() {
+                if (auto self = selfRef.lock()) {
+                    self->onGDPPScan(nullptr);
+                }
+            },
+            [selfRef](gdpp::core::LevelDifficultyProfile const& updated) {
+                if (auto self = selfRef.lock()) {
+                    self->applyProfileToUI(updated);
+                }
+            },
+            [selfRef]() {
+                if (auto self = selfRef.lock()) {
+                    self->onGDPPPlay(nullptr);
+                }
+            }
+        );
+        m_fields->m_openPopup = popup;
+        popup->show();
     }
 
     void onGDPPScan(CCObject* /*sender*/) {
@@ -135,12 +210,15 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
 
         if (m_fields->m_ratingBadge) {
             m_fields->m_ratingBadge->setString("Scanning...");
+            m_fields->m_ratingBadge->setColor({220, 220, 235});
         }
 
         const int32_t levelId = m_level->m_levelID.value();
+        const int32_t levelVersion = m_level->m_levelVersion;
         WeakRef<GDPPLevelInfoLayer> selfRef = this;
 
-        std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed), solverCfg, levelId]() mutable {
+        std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
+                     solverCfg, levelId, levelVersion]() mutable {
             gdpp::core::LevelData levelData;
             auto parseRes = levelData.parseDecompressed(decompressed);
 
@@ -169,43 +247,30 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
                 return;
             }
 
-            Loader::get()->queueInMainThread([selfRef, levelId, objCount = levelData.objects.size(),
-                                              complexCount = levelData.complexTriggerCount,
-                                              pathRes = std::move(pathRes), winRes = std::move(winRes)]() {
+            gdpp::core::StrainEngine strain;
+            gdpp::core::StrainProfileMeta meta{
+                .levelId = levelId,
+                .levelVersion = levelVersion,
+                .levelLengthX = levelData.levelEndX,
+                .usedMacroFallback = pathRes.usedMacroFallback,
+                .inhumanFlag = pathRes.inhumanFlag,
+                .solverConfidence = pathRes.confidence
+            };
+            auto profile = strain.computeProfile(std::move(winRes.actions), meta);
+
+            Loader::get()->queueInMainThread([selfRef, profile = std::move(profile)]() mutable {
+                gdpp::core::SessionManager::get().cacheProfile(profile);
                 auto self = selfRef.lock();
                 if (!self) {
                     return;
                 }
                 self->m_fields->m_scanning = false;
+                self->applyProfileToUI(profile);
 
-                if (self->m_fields->m_ratingBadge) {
-                    std::string label = pathRes.solved
-                        ? fmt::format("{}t min | {:.0f} CPS", winRes.tightestWindowTicks, winRes.peakCps)
-                        : fmt::format("Part {:.0f}%", pathRes.progressReached * 100.f);
-                    self->m_fields->m_ratingBadge->setString(label.c_str());
+                // Open the full interactive analysis popup if not already open.
+                if (!self->m_fields->m_openPopup.lock()) {
+                    self->onGDPPOpenAnalysis(nullptr);
                 }
-
-                std::string body = fmt::format(
-                    "Level <cy>{}</c>\n"
-                    "Status: {}\n"
-                    "Objects Parsed: {} (2.2 complex triggers: {})\n"
-                    "Actions Analyzed: {}\n"
-                    "Tightest Window: <cj>{} ticks ({:.1f} ms)</c>\n"
-                    "Peak Local CPS: {:.1f}\n"
-                    "Human Constraint: {}\n"
-                    "Confidence: {}",
-                    levelId,
-                    pathRes.solved ? "<cg>SOLVED</c>" : fmt::format("<co>PARTIAL ({:.0f}%)</c>", pathRes.progressReached * 100.f),
-                    objCount,
-                    complexCount,
-                    winRes.actions.size(),
-                    winRes.tightestWindowTicks,
-                    static_cast<float>(winRes.tightestWindowTicks) * (1000.f / 240.f),
-                    winRes.peakCps,
-                    pathRes.inhumanFlag ? "<cr>INHUMAN REQUIRED</c>" : "<cg>HUMAN-VIABLE</c>",
-                    pathRes.confidence
-                );
-                FLAlertLayer::create("GD-PP Phase 2 Scan Report", body, "OK")->show();
             });
         }).detach();
     }

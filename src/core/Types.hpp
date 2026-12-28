@@ -52,6 +52,8 @@ namespace gdpp::core {
         float peakCps = 0.f;
         uint16_t minWindowTicks = 0;
         bool isChokePoint = false;
+        bool isSpamSection = false;
+        float ppWeight = 0.f;
     };
 
     struct ChokePoint {
@@ -71,6 +73,12 @@ namespace gdpp::core {
         uint32_t schemaVersion = 1;
         float starRating = 0.f;
         float maxPP = 0.f;
+        float peakStrain = 0.f;
+        float peakCps = 0.f;
+        uint16_t minWindowTicks = 0;
+        uint32_t actionCount = 0;
+        uint32_t spamBucketCount = 0;
+        float levelLengthX = 0.f;
         bool usedMacroFallback = false;
         bool inhumanFlag = false;
         std::string solverConfidence = "none";

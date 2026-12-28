@@ -59,6 +59,8 @@ if (GDPP_BUILD_MOD)
         src/bridge/EclipseBridge.cpp
         src/hooks/SafeNoclip.cpp
         src/hooks/LevelInfoHook.cpp
+        src/ui/DifficultyGraphNode.cpp
+        src/ui/LevelAnalysisPopup.cpp
     )
 
     target_include_directories(${PROJECT_NAME} PRIVATE src)
@@ -74,6 +76,7 @@ if (GDPP_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_phase1_session.cpp
         tests/test_phase2_physics_solver.cpp
+        tests/test_phase3_strain.cpp
     )
     target_include_directories(gdpp_tests PRIVATE src tests)
     target_link_libraries(gdpp_tests PRIVATE gdpp_core)

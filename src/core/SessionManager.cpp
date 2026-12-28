@@ -4,6 +4,13 @@
 
 namespace gdpp::core {
 
+    namespace {
+        [[nodiscard]] constexpr uint64_t profileCacheKey(int32_t levelId, int32_t levelVersion) noexcept {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(levelId)) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(levelVersion));
+        }
+    } // namespace
+
     SessionManager& SessionManager::get() {
         static SessionManager instance;
         return instance;
@@ -26,13 +33,33 @@ namespace gdpp::core {
         return m_armed && m_armedLevelId == levelId;
     }
 
+    void SessionManager::cacheProfile(LevelDifficultyProfile profile) {
+        const uint64_t key = profileCacheKey(profile.levelId, profile.levelVersion);
+        m_profileCache[key] = std::move(profile);
+    }
+
+    std::optional<LevelDifficultyProfile> SessionManager::getCachedProfile(
+        int32_t levelId,
+        int32_t levelVersion
+    ) const {
+        auto it = m_profileCache.find(profileCacheKey(levelId, levelVersion));
+        if (it == m_profileCache.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
     void SessionManager::beginSession(
         int32_t levelId,
         int32_t levelVersion,
         std::optional<LevelDifficultyProfile> profile
     ) {
         m_armed = false;
-        m_profile = std::move(profile);
+        if (profile.has_value()) {
+            m_profile = std::move(profile);
+        } else {
+            m_profile = getCachedProfile(levelId, levelVersion);
+        }
 
         m_state = LivePPRunState{};
         m_state.levelId = levelId;
@@ -53,6 +80,31 @@ namespace gdpp::core {
     void SessionManager::populateSectionsFromProfile() {
         m_state.sections.clear();
         if (!m_profile.has_value()) {
+            return;
+        }
+
+        // Prefer Phase 3 curve buckets when they carry pre-normalized ppWeights.
+        bool curveHasWeights = false;
+        for (auto const& bucket : m_profile->curve) {
+            if (bucket.ppWeight > 0.f) {
+                curveHasWeights = true;
+                break;
+            }
+        }
+
+        if (curveHasWeights) {
+            m_state.sections.reserve(m_profile->curve.size());
+            for (uint32_t i = 0; i < static_cast<uint32_t>(m_profile->curve.size()); ++i) {
+                auto const& bucket = m_profile->curve[i];
+                SectionRunState section;
+                section.sectionIndex = i;
+                section.startX = bucket.startX;
+                section.endX = bucket.endX;
+                section.ppWeight = bucket.ppWeight;
+                section.isChokePoint = bucket.isChokePoint;
+                section.status = SectionStatus::Pending;
+                m_state.sections.push_back(section);
+            }
             return;
         }
 

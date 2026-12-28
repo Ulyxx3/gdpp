@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace gdpp::core {
 
@@ -24,6 +25,15 @@ namespace gdpp::core {
 
         /// @brief Returns true if PP Mode was armed for `levelId`.
         [[nodiscard]] bool isArmedForLevel(int32_t levelId) const noexcept;
+
+        /// @brief Caches a computed or fetched difficulty profile keyed by `(levelId, levelVersion)`.
+        void cacheProfile(LevelDifficultyProfile profile);
+
+        /// @brief Retrieves a cached difficulty profile if present.
+        [[nodiscard]] std::optional<LevelDifficultyProfile> getCachedProfile(
+            int32_t levelId,
+            int32_t levelVersion
+        ) const;
 
         /// @brief Starts an active Safe-Noclip PP session for the given level.
         void beginSession(
@@ -74,6 +84,7 @@ namespace gdpp::core {
 
         std::optional<NoclipCollisionEvent> m_lastCollision;
         std::optional<LevelDifficultyProfile> m_profile;
+        std::unordered_map<uint64_t, LevelDifficultyProfile> m_profileCache;
         LivePPRunState m_state;
     };
 
