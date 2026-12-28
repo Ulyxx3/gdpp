@@ -71,39 +71,57 @@ namespace gdpp::ui {
         m_mainLayer->addChild(tabMenu);
 
         // Column header strip
+        const float scrollX = 16.f;
+        const float scrollY = 38.f;
+        const CCSize scrollSize{size.width - 42.f, size.height - 114.f};
+
         auto* hdrBg = CCDrawNode::create();
         hdrBg->m_bUseArea = false;
         std::array<CCPoint, 4> hdr = {
-            CCPoint{16.f, size.height - 74.f},
-            CCPoint{16.f, size.height - 59.f},
-            CCPoint{size.width - 26.f, size.height - 59.f},
-            CCPoint{size.width - 26.f, size.height - 74.f}
+            CCPoint{scrollX, size.height - 74.f},
+            CCPoint{scrollX, size.height - 59.f},
+            CCPoint{scrollX + scrollSize.width, size.height - 59.f},
+            CCPoint{scrollX + scrollSize.width, size.height - 74.f}
         };
         hdrBg->drawPolygon(hdr.data(), hdr.size(), {0.07f, 0.09f, 0.14f, 0.85f}, 0.5f, {0.35f, 0.42f, 0.58f, 0.5f});
         m_mainLayer->addChild(hdrBg);
 
-        m_headerLabel = CCLabelBMFont::create("", "chatFont.fnt");
-        m_headerLabel->setScale(0.46f);
-        m_headerLabel->setColor({185, 200, 225});
-        m_headerLabel->setPosition({(size.width - 10.f) * 0.5f, size.height - 66.5f});
-        m_mainLayer->addChild(m_headerLabel);
+        m_headerRow = CCNode::create();
+        m_headerRow->setPosition({scrollX, size.height - 66.5f});
+        m_mainLayer->addChild(m_headerRow, 2);
 
-        // Scrollable rows
-        const CCSize scrollSize{size.width - 42.f, size.height - 114.f};
+        // Subtle framed backdrop behind ScrollLayer so list boundaries are clear
+        auto* listBg = CCDrawNode::create();
+        listBg->m_bUseArea = false;
+        std::array<CCPoint, 4> lrect = {
+            CCPoint{scrollX, scrollY},
+            CCPoint{scrollX, scrollY + scrollSize.height},
+            CCPoint{scrollX + scrollSize.width, scrollY + scrollSize.height},
+            CCPoint{scrollX + scrollSize.width, scrollY}
+        };
+        listBg->drawPolygon(lrect.data(), lrect.size(), {0.04f, 0.05f, 0.09f, 0.50f}, 0.5f, {0.32f, 0.38f, 0.52f, 0.45f});
+        m_mainLayer->addChild(listBg, 0);
+
+        // Scrollable rows (anchor at bottom-left so setPosition aligns inside the list box)
         m_scroll = ScrollLayer::create(scrollSize);
-        m_scroll->setPosition({16.f, 38.f});
-        m_mainLayer->addChild(m_scroll);
+        m_scroll->ignoreAnchorPointForPosition(false);
+        m_scroll->setAnchorPoint({0.f, 0.f});
+        m_scroll->setPosition({scrollX, scrollY});
+        m_scroll->m_contentLayer->ignoreAnchorPointForPosition(false);
+        m_scroll->m_contentLayer->setAnchorPoint({0.f, 0.f});
+        m_scroll->m_contentLayer->setPosition({0.f, 0.f});
+        m_mainLayer->addChild(m_scroll, 1);
 
         m_scrollbar = Scrollbar::create(m_scroll);
         m_scrollbar->setAnchorPoint({0.5f, 0.f});
-        m_scrollbar->setPosition({size.width - 18.f, 38.f});
-        m_mainLayer->addChild(m_scrollbar);
+        m_scrollbar->setPosition({scrollX + scrollSize.width + 8.f, scrollY});
+        m_mainLayer->addChild(m_scrollbar, 2);
 
         m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
         m_statusLabel->setScale(0.55f);
         m_statusLabel->setColor({210, 215, 225});
-        m_statusLabel->setPosition({size.width * 0.5f, scrollSize.height * 0.5f + 38.f});
-        m_mainLayer->addChild(m_statusLabel);
+        m_statusLabel->setPosition({scrollX + scrollSize.width * 0.5f, scrollY + scrollSize.height * 0.5f});
+        m_mainLayer->addChild(m_statusLabel, 3);
 
         // Pinned bottom bar for logged-in player's own rank/PP
         auto* selfBg = CCDrawNode::create();
@@ -138,6 +156,34 @@ namespace gdpp::ui {
         Popup::onExit();
     }
 
+    void LeaderboardPopup::rebuildColumnHeaders() {
+        if (!m_headerRow || !m_scroll) return;
+        m_headerRow->removeAllChildren();
+        const float scrollW = m_scroll->getContentSize().width;
+
+        auto addCol = [&](char const* text, float x, float anchorX) {
+            auto* lbl = CCLabelBMFont::create(text, "chatFont.fnt");
+            lbl->setScale(0.48f);
+            lbl->setColor({185, 200, 225});
+            lbl->setAnchorPoint({anchorX, 0.5f});
+            lbl->setPosition({x, 0.f});
+            m_headerRow->addChild(lbl);
+        };
+
+        if (m_tab == Tab::Global) {
+            addCol("Rank", 8.f, 0.f);
+            addCol("Player", 48.f, 0.f);
+            addCol("Total PP", scrollW - 68.f, 1.f);
+            addCol("Plays", scrollW - 8.f, 1.f);
+        } else {
+            addCol("Rank", 8.f, 0.f);
+            addCol("Player", 44.f, 0.f);
+            addCol("PP", scrollW - 130.f, 1.f);
+            addCol("Chokes", scrollW - 64.f, 1.f);
+            addCol("Miss / %", scrollW - 8.f, 1.f);
+        }
+    }
+
     void LeaderboardPopup::updateTabButtons() {
         if (m_globalTabBtn) {
             m_globalTabBtn->setOpacity(m_tab == Tab::Global ? 255 : 155);
@@ -145,13 +191,7 @@ namespace gdpp::ui {
         if (m_levelTabBtn) {
             m_levelTabBtn->setOpacity(m_tab == Tab::Level ? 255 : 155);
         }
-        if (m_headerLabel) {
-            if (m_tab == Tab::Global) {
-                m_headerLabel->setString("Rank     |     Player (tap for profile)     |     Total PP     |     Plays");
-            } else {
-                m_headerLabel->setString("Rank     |     Player     |     PP     |     Chokes     |     Miss / %");
-            }
-        }
+        this->rebuildColumnHeaders();
     }
 
     void LeaderboardPopup::switchTab(Tab tab) {
@@ -216,12 +256,15 @@ namespace gdpp::ui {
         if (m_selfBarLabel && m_selfAccountId > 0) {
             if (data.selfEntry.has_value()) {
                 auto const& me = *data.selfEntry;
+                std::string playsTxt = (me.playCount == 1)
+                    ? "1 play"
+                    : fmt::format("{} plays", me.playCount);
                 m_selfBarLabel->setString(fmt::format(
-                    "You: #{} {}  —  {:.1f} PP  ({} plays)  [Tap Profile]",
-                    me.globalRank, me.username, me.totalPP, me.playCount
+                    "You: Rank {} {}  -  {:.1f} PP  ({})  [Tap Profile]",
+                    me.globalRank, me.username, me.totalPP, playsTxt
                 ).c_str());
             } else {
-                m_selfBarLabel->setString("You: Unranked — submit a ranked PP run!  [Tap Profile]");
+                m_selfBarLabel->setString("You: Unranked - submit a ranked PP run!  [Tap Profile]");
             }
         }
 
@@ -239,9 +282,13 @@ namespace gdpp::ui {
         const float scrollW = m_scroll->getContentSize().width;
         const float scrollH = m_scroll->getContentSize().height;
         const float totalH = std::max(scrollH, static_cast<float>(data.entries.size()) * rowH + 4.f);
+        content->ignoreAnchorPointForPosition(false);
+        content->setAnchorPoint({0.f, 0.f});
         content->setContentSize({scrollW, totalH});
 
         auto* menu = CCMenu::create();
+        menu->ignoreAnchorPointForPosition(false);
+        menu->setAnchorPoint({0.f, 0.f});
         menu->setPosition({0.f, 0.f});
         menu->setContentSize({scrollW, totalH});
         content->addChild(menu, 2);
@@ -265,7 +312,7 @@ namespace gdpp::ui {
             rowBg->drawPolygon(rect.data(), rect.size(), bgCol, 0.f, {0, 0, 0, 0});
             content->addChild(rowBg, 1);
 
-            auto* rankLbl = CCLabelBMFont::create(fmt::format("#{}", p.globalRank).c_str(), "bigFont.fnt");
+            auto* rankLbl = CCLabelBMFont::create(fmt::format("{}.", p.globalRank).c_str(), "bigFont.fnt");
             rankLbl->setScale(0.32f);
             rankLbl->setAnchorPoint({0.f, 0.5f});
             rankLbl->setPosition({8.f, y});
@@ -285,11 +332,14 @@ namespace gdpp::ui {
             auto* ppLbl = CCLabelBMFont::create(fmt::format("{:.1f} PP", p.totalPP).c_str(), "goldFont.fnt");
             ppLbl->setScale(0.34f);
             ppLbl->setAnchorPoint({1.f, 0.5f});
-            ppLbl->setPosition({scrollW - 62.f, y});
+            ppLbl->setPosition({scrollW - 68.f, y});
             content->addChild(ppLbl, 2);
 
-            auto* playsLbl = CCLabelBMFont::create(fmt::format("{} plays", p.playCount).c_str(), "chatFont.fnt");
-            playsLbl->setScale(0.42f);
+            std::string playsTxt = (p.playCount == 1)
+                ? "1 play"
+                : fmt::format("{} plays", p.playCount);
+            auto* playsLbl = CCLabelBMFont::create(playsTxt.c_str(), "chatFont.fnt");
+            playsLbl->setScale(0.44f);
             playsLbl->setAnchorPoint({1.f, 0.5f});
             playsLbl->setPosition({scrollW - 8.f, y});
             playsLbl->setColor({185, 198, 218});
@@ -314,9 +364,13 @@ namespace gdpp::ui {
         const float scrollW = m_scroll->getContentSize().width;
         const float scrollH = m_scroll->getContentSize().height;
         const float totalH = std::max(scrollH, static_cast<float>(rows.size()) * rowH + 4.f);
+        content->ignoreAnchorPointForPosition(false);
+        content->setAnchorPoint({0.f, 0.f});
         content->setContentSize({scrollW, totalH});
 
         auto* menu = CCMenu::create();
+        menu->ignoreAnchorPointForPosition(false);
+        menu->setAnchorPoint({0.f, 0.f});
         menu->setPosition({0.f, 0.f});
         menu->setContentSize({scrollW, totalH});
         content->addChild(menu, 2);
@@ -339,7 +393,7 @@ namespace gdpp::ui {
             rowBg->drawPolygon(rect.data(), rect.size(), bgCol, 0.f, {0, 0, 0, 0});
             content->addChild(rowBg, 1);
 
-            auto* rankLbl = CCLabelBMFont::create(fmt::format("#{}", i + 1).c_str(), "bigFont.fnt");
+            auto* rankLbl = CCLabelBMFont::create(fmt::format("{}.", i + 1).c_str(), "bigFont.fnt");
             rankLbl->setScale(0.32f);
             rankLbl->setAnchorPoint({0.f, 0.5f});
             rankLbl->setPosition({8.f, y});
@@ -356,7 +410,7 @@ namespace gdpp::ui {
             auto* ppLbl = CCLabelBMFont::create(fmt::format("{:.1f} PP", s.earnedPP).c_str(), "goldFont.fnt");
             ppLbl->setScale(0.33f);
             ppLbl->setAnchorPoint({1.f, 0.5f});
-            ppLbl->setPosition({scrollW - 122.f, y});
+            ppLbl->setPosition({scrollW - 130.f, y});
             content->addChild(ppLbl, 2);
 
             auto* chokeLbl = CCLabelBMFont::create(
@@ -364,7 +418,7 @@ namespace gdpp::ui {
             );
             chokeLbl->setScale(0.42f);
             chokeLbl->setAnchorPoint({1.f, 0.5f});
-            chokeLbl->setPosition({scrollW - 62.f, y});
+            chokeLbl->setPosition({scrollW - 64.f, y});
             chokeLbl->setColor({145, 240, 175});
             content->addChild(chokeLbl, 2);
 
@@ -373,7 +427,7 @@ namespace gdpp::ui {
             );
             missLbl->setScale(0.42f);
             missLbl->setAnchorPoint({1.f, 0.5f});
-            missLbl->setPosition({scrollW - 6.f, y});
+            missLbl->setPosition({scrollW - 8.f, y});
             missLbl->setColor({210, 218, 230});
             content->addChild(missLbl, 2);
         }

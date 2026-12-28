@@ -8,6 +8,7 @@ namespace gdpp::core {
 
     constexpr double PHYSICS_TPS = 240.0;
     constexpr double HALF_TICK_TPS = 480.0;
+    constexpr uint32_t PROFILE_SCHEMA_VERSION = 2;
 
     /// @brief Converts GD 2.208+ `m_gameState.m_currentProgress` (480 half-ticks/s) to 240 TPS ticks.
     [[nodiscard]] constexpr uint32_t halfTicksToTicks(uint32_t rawHalfTickProgress) noexcept {
@@ -70,7 +71,8 @@ namespace gdpp::core {
     struct LevelDifficultyProfile {
         int32_t levelId = 0;
         int32_t levelVersion = 0;
-        uint32_t schemaVersion = 1;
+        uint32_t schemaVersion = PROFILE_SCHEMA_VERSION;
+        int32_t starsCount = 0;
         float starRating = 0.f;
         float maxPP = 0.f;
         float peakStrain = 0.f;
@@ -84,6 +86,11 @@ namespace gdpp::core {
         std::string solverConfidence = "none";
         std::vector<StrainBucket> curve;
         std::vector<ChokePoint> chokePoints;
+        // Local-only replay cache (not uploaded to Supabase)
+        std::vector<TickInput> scannedInputs;
+        std::vector<ActionWindow> scannedActions;
+
+        [[nodiscard]] bool isRated() const noexcept { return starsCount > 0; }
     };
 
     enum class SectionStatus : uint8_t {
@@ -143,6 +150,8 @@ namespace gdpp::core {
     struct LivePPRunState {
         int32_t levelId = 0;
         int32_t levelVersion = 0;
+        int32_t starsCount = 0;
+        bool isRated = true;
         bool active = false;
         bool completed = false;
         float currentPP = 0.f;
@@ -161,6 +170,10 @@ namespace gdpp::core {
         ChokeHudStatus chokeHudStatus = ChokeHudStatus::Clean;
         RunIntegrityStatus integrity;
         std::vector<SectionRunState> sections;
+
+        [[nodiscard]] float rankedPP() const noexcept {
+            return (isRated && integrity.isRanked) ? currentPP : 0.f;
+        }
     };
 
     // V1 Player Profiles & Global Leaderboard types

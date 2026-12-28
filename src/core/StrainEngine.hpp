@@ -10,7 +10,7 @@ namespace gdpp::core {
 
     struct StrainConfig {
         uint32_t numBuckets = 100;
-        double strainDecayBase = 0.15;     // Per-second exponential decay factor
+        double strainDecayBase = 0.14;     // Per-second exponential decay factor
         float humanSigmaMs = 18.0f;        // Std-dev (ms) for erf timing pass-probability kernel
         float spamCpsThreshold = 9.0f;     // Local CPS threshold for spam-section tagging
         float chokeSigmaThreshold = 1.25f; // Std-devs above mean for choke-point tagging
@@ -22,10 +22,12 @@ namespace gdpp::core {
     struct StrainProfileMeta {
         int32_t levelId = 0;
         int32_t levelVersion = 0;
+        int32_t starsCount = 0;
         float levelLengthX = 0.f;
         bool usedMacroFallback = false;
         bool inhumanFlag = false;
         std::string solverConfidence = "high";
+        std::vector<TickInput> sourceInputs;
     };
 
     /// @brief osu! ppv2-inspired strain decay, choke-point/spam tagger, Star Rating & Max PP engine.

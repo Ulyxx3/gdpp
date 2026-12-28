@@ -1,6 +1,7 @@
 #include "TestFramework.hpp"
 
 #include "core/RankingMath.hpp"
+#include "core/SessionManager.hpp"
 
 #include <cmath>
 #include <limits>
@@ -126,6 +127,44 @@ GDPP_TEST(ScorePayloadBoundaryValidation) {
     auto badLevel = valid;
     badLevel.levelId = 0;
     EXPECT_FALSE(validateScorePayload(badLevel).valid);
+
+    auto unrated = valid;
+    unrated.isRated = false;
+    unrated.starsCount = 0;
+    EXPECT_FALSE(validateScorePayload(unrated).valid);
+
+    auto overCeiling = valid;
+    overCeiling.maxPP = 1500.f;
+    overCeiling.earnedPP = 1400.f;
+    EXPECT_FALSE(validateScorePayload(overCeiling).valid);
+}
+
+GDPP_TEST(UnratedLevelAwardsZeroRankedPP) {
+    SessionManager mgr;
+    LevelDifficultyProfile profile;
+    profile.levelId = 888;
+    profile.levelVersion = 1;
+    profile.starsCount = 0;
+    profile.starRating = 7.0f;
+    profile.maxPP = 350.f;
+    profile.curve.push_back(StrainBucket{
+        .progressPct = 50.f,
+        .startX = 0.f,
+        .endX = 500.f,
+        .strain = 5.f,
+        .ppWeight = 350.f
+    });
+
+    mgr.armForLevel(888, 1, "Unrated Test", 0);
+    mgr.beginSession(888, 1, profile);
+    EXPECT_FALSE(mgr.state().isRated);
+    EXPECT_FALSE(mgr.state().integrity.isRanked);
+
+    mgr.onPhysicsTick(600.f, 100.f, 200u);
+    auto done = mgr.completeRun();
+    EXPECT_FALSE(done.isRated);
+    EXPECT_FALSE(done.integrity.isRanked);
+    EXPECT_NEAR(done.rankedPP(), 0.f, 1e-5);
 }
 
 GDPP_TEST(RankingMathEdgeCasesNoNaN) {

@@ -16,10 +16,17 @@ namespace gdpp::core {
         return instance;
     }
 
-    void SessionManager::armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName) {
+    void SessionManager::armForLevel(
+        int32_t levelId,
+        int32_t levelVersion,
+        std::string levelName,
+        int32_t starsCount
+    ) {
         m_armed = true;
         m_armedLevelId = levelId;
         m_armedLevelVersion = levelVersion;
+        m_armedStarsCount = starsCount;
+        m_hasArmedStars = true;
         m_levelName = std::move(levelName);
     }
 
@@ -27,6 +34,8 @@ namespace gdpp::core {
         m_armed = false;
         m_armedLevelId = 0;
         m_armedLevelVersion = 0;
+        m_armedStarsCount = 0;
+        m_hasArmedStars = false;
     }
 
     bool SessionManager::isArmedForLevel(int32_t levelId) const noexcept {
@@ -52,9 +61,15 @@ namespace gdpp::core {
     void SessionManager::beginSession(
         int32_t levelId,
         int32_t levelVersion,
-        std::optional<LevelDifficultyProfile> profile
+        std::optional<LevelDifficultyProfile> profile,
+        std::optional<int32_t> starsCountOverride
     ) {
+        const bool hadArmedStars = m_hasArmedStars;
+        const int32_t armedStars = m_armedStarsCount;
         m_armed = false;
+        m_hasArmedStars = false;
+        m_armedStarsCount = 0;
+
         if (profile.has_value()) {
             m_profile = std::move(profile);
         } else {
@@ -64,6 +79,16 @@ namespace gdpp::core {
         m_state = LivePPRunState{};
         m_state.levelId = levelId;
         m_state.levelVersion = levelVersion;
+        if (starsCountOverride.has_value()) {
+            m_state.starsCount = *starsCountOverride;
+            m_state.isRated = (*starsCountOverride > 0);
+        } else if (hadArmedStars) {
+            m_state.starsCount = armedStars;
+            m_state.isRated = (armedStars > 0);
+        } else {
+            m_state.starsCount = 0;
+            m_state.isRated = true;
+        }
         m_state.active = true;
         m_state.completed = false;
 
@@ -71,6 +96,10 @@ namespace gdpp::core {
         if (m_profile.has_value()) {
             m_state.maxPossiblePP = m_profile->maxPP;
             m_ppEngine.syncToState(m_state);
+        }
+
+        if (!m_state.isRated) {
+            m_state.integrity.addViolation("UnratedLevel");
         }
 
         m_wouldDieTick = false;
@@ -160,6 +189,18 @@ namespace gdpp::core {
         m_state.failedSections = 0;
         m_state.chokeHudStatus = ChokeHudStatus::Clean;
         m_state.integrity = std::move(integrity);
+        if (!m_state.isRated) {
+            bool hasUnrated = false;
+            for (auto const& v : m_state.integrity.violations) {
+                if (v == "UnratedLevel") {
+                    hasUnrated = true;
+                    break;
+                }
+            }
+            if (!hasUnrated) {
+                m_state.integrity.addViolation("UnratedLevel");
+            }
+        }
 
         m_ppEngine.reset();
         if (m_ppEngine.hasProfile()) {
@@ -261,6 +302,8 @@ namespace gdpp::core {
         m_armed = false;
         m_armedLevelId = 0;
         m_armedLevelVersion = 0;
+        m_armedStarsCount = 0;
+        m_hasArmedStars = false;
         m_levelName.clear();
         m_wouldDieTick = false;
         m_deadLastTick = false;

@@ -53,25 +53,29 @@ namespace gdpp::ui {
         auto size = m_mainLayer->getContentSize();
         float stars = profile.has_value() ? profile->starRating : 0.f;
 
-        // Hero PP score + percentage of max PP
+        // Hero PP score + percentage of max PP (or Unrated notice)
+        const bool isRated = m_state.isRated;
         float pctOfMax = (m_state.maxPossiblePP > 0.f)
             ? (m_state.currentPP / m_state.maxPossiblePP) * 100.f
             : 0.f;
 
-        auto* heroPP = CCLabelBMFont::create(
-            fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax).c_str(),
-            "goldFont.fnt"
-        );
-        heroPP->setScale(0.62f);
+        std::string heroText = isRated
+            ? fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax)
+            : "0.0 PP — Unrated (No Ranked PP)";
+        auto* heroPP = CCLabelBMFont::create(heroText.c_str(), "goldFont.fnt");
+        heroPP->setScale(isRated ? 0.60f : 0.44f);
         heroPP->setPosition({size.width * 0.5f, size.height - 46.f});
         m_mainLayer->addChild(heroPP);
 
         // Star Rating + Integrity badge
-        auto* starBadge = CCLabelBMFont::create(
-            stars > 0.f ? fmt::format("{:.2f} * Difficulty", stars).c_str() : "Unrated Scan",
-            "bigFont.fnt"
-        );
-        starBadge->setScale(0.42f);
+        std::string starText;
+        if (isRated) {
+            starText = stars > 0.f ? fmt::format("{:.2f} * Difficulty", stars) : "Difficulty Unscanned";
+        } else {
+            starText = fmt::format("{:.2f} * (Practice Sim: {:.1f} PP)", stars, m_state.currentPP);
+        }
+        auto* starBadge = CCLabelBMFont::create(starText.c_str(), "bigFont.fnt");
+        starBadge->setScale(isRated ? 0.42f : 0.34f);
         starBadge->setColor(DifficultyGraphNode::starRatingColor(stars));
         starBadge->setPosition({size.width * 0.5f, size.height - 68.f});
         m_mainLayer->addChild(starBadge);
@@ -103,7 +107,10 @@ namespace gdpp::ui {
         // Run integrity line
         std::string integrityText;
         ccColor3B integrityColor = {100, 245, 145};
-        if (m_state.integrity.isRanked) {
+        if (!m_state.isRated) {
+            integrityColor = {255, 195, 115};
+            integrityText = "Integrity: UNRANKED (UnratedLevel — Rated levels only)";
+        } else if (m_state.integrity.isRanked) {
             integrityText = "Integrity: RANKED ELIGIBLE (Safe Mode Enforced)";
         } else {
             integrityColor = {255, 115, 115};
@@ -140,12 +147,13 @@ namespace gdpp::ui {
         retryBtn->setPosition({-110.f, 0.f});
         btnMenu->addChild(retryBtn);
 
-        const char* submitTex = m_state.integrity.isRanked ? "GJ_button_05.png" : "GJ_button_06.png";
+        const bool canSubmit = m_state.isRated && m_state.integrity.isRanked;
+        const char* submitTex = canSubmit ? "GJ_button_05.png" : "GJ_button_06.png";
         auto* submitSpr = ButtonSprite::create("Submit Score", 104, true, "bigFont.fnt", submitTex, 26.f, 0.40f);
         auto* submitBtn = CCMenuItemSpriteExtra::create(submitSpr, this, menu_selector(RunResultsPopup::onSubmitPressed));
         submitBtn->setPosition({0.f, 0.f});
-        if (!m_state.integrity.isRanked) {
-            submitBtn->setOpacity(175);
+        if (!canSubmit) {
+            submitBtn->setOpacity(150);
         }
         btnMenu->addChild(submitBtn);
 
@@ -174,6 +182,15 @@ namespace gdpp::ui {
 
     void RunResultsPopup::onSubmitPressed(CCObject* /*sender*/) {
         if (m_submitting) {
+            return;
+        }
+        if (!m_state.isRated) {
+            FLAlertLayer::create(
+                "Unrated Level",
+                "Ranked PP is only awarded on <cy>Rated levels</c> (stars > 0).\n\n"
+                "You can still scan and practice unrated levels in Safe-Noclip for testing.",
+                "OK"
+            )->show();
             return;
         }
         if (!m_state.integrity.isRanked) {
@@ -206,13 +223,15 @@ namespace gdpp::ui {
             .levelId = m_state.levelId,
             .levelVersion = m_state.levelVersion,
             .levelName = m_levelName,
-            .earnedPP = m_state.currentPP,
+            .earnedPP = m_state.rankedPP(),
             .maxPP = m_state.maxPossiblePP,
             .cleanChokes = m_state.cleanChokes,
             .totalChokes = m_state.totalChokes,
             .noclipMisses = m_state.effectiveMisses,
             .progressPct = m_state.progressPct,
-            .isRankedEligible = m_state.integrity.isRanked
+            .isRankedEligible = m_state.integrity.isRanked,
+            .isRated = m_state.isRated,
+            .starsCount = m_state.starsCount
         };
 
         WeakRef<RunResultsPopup> selfRef = this;
@@ -254,7 +273,7 @@ namespace gdpp::ui {
                     auto r = subRes.unwrap();
                     if (r.isNewPB) {
                         std::string msg = fmt::format(
-                            "New PB! +{:.1f} Total PP | Rank #{}",
+                            "New PB! +{:.1f} Total PP | Rank {}",
                             r.ppGain, r.globalRank
                         );
                         if (self2->m_submitStatusLabel) {
@@ -267,7 +286,7 @@ namespace gdpp::ui {
                                 "<cg>New Personal Best!</c>\n"
                                 "Run PP: <cy>{:.1f}</c> (prev {:.1f})\n"
                                 "Total PP: <cg>{:.1f}</c> (+{:.1f})\n"
-                                "Global Rank: <cj>#{}</c>",
+                                "Global Rank: <cj>Rank {}</c>",
                                 r.earnedPP, r.previousBestPP, r.totalPP, r.ppGain, r.globalRank
                             ),
                             "OK"

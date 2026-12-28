@@ -104,12 +104,14 @@ GDPP_TEST(StarRatingAndMaxPPMonotonicAcrossTiers) {
     EXPECT_TRUE(medium.maxPP < hard.maxPP);
     EXPECT_TRUE(hard.maxPP < extreme.maxPP);
 
-    // Calibrated osu!-inspired sanity bands
+    // Calibrated osu!-inspired sanity bands (~1200 PP Top-1 ceiling)
     EXPECT_TRUE(easy.starRating >= 1.2f && easy.starRating <= 3.0f);
     EXPECT_TRUE(hard.starRating >= 4.0f && hard.starRating <= 7.0f);
-    EXPECT_TRUE(extreme.starRating >= 8.0f && extreme.starRating <= 13.0f);
+    EXPECT_TRUE(extreme.starRating >= 9.0f && extreme.starRating <= 14.0f);
     EXPECT_TRUE(easy.maxPP >= 15.f && easy.maxPP <= 90.f);
-    EXPECT_TRUE(extreme.maxPP >= 600.f && extreme.maxPP <= 2500.f);
+    EXPECT_TRUE(extreme.maxPP >= 750.f && extreme.maxPP <= 1250.f);
+    EXPECT_EQ(extreme.schemaVersion, PROFILE_SCHEMA_VERSION);
+    EXPECT_TRUE(!extreme.scannedInputs.empty());
 }
 
 GDPP_TEST(IsolatedTightChokePointTaggedAndWeighted) {
@@ -317,4 +319,73 @@ GDPP_TEST(GeometricFallbackProducesCurveOnTriggerBlockedLevel) {
     EXPECT_TRUE(profile.peakStrain > 0.f);
     EXPECT_TRUE(!profile.chokePoints.empty());
     EXPECT_NEAR(sumWeights(profile), profile.maxPP, 0.5f);
+}
+
+GDPP_TEST(PrecisionGapsDominateOverForgivingSpam) {
+    StrainEngine engine;
+
+    // Exact same high CPS (12 CPS, 20-tick spacing):
+    // Leyak-like forgiving spam (wide 12-tick windows) vs Fiberglass-like precision spam (tight 2-tick windows)
+    auto forgivingSpam = engine.computeProfile(
+        makeUniformActions(220, 12, 12.0f, 20, PlayerMode::Wave, 2.0f, true),
+        StrainProfileMeta{.levelId = 58225929, .levelVersion = 1, .starsCount = 10, .levelLengthX = 12000.f}
+    );
+    auto precisionSpam = engine.computeProfile(
+        makeUniformActions(220, 2, 12.0f, 20, PlayerMode::Wave, 2.0f, true),
+        StrainProfileMeta{.levelId = 99999901, .levelVersion = 1, .starsCount = 10, .levelLengthX = 12000.f}
+    );
+
+    EXPECT_TRUE(allFinite(forgivingSpam));
+    EXPECT_TRUE(allFinite(precisionSpam));
+    EXPECT_TRUE(forgivingSpam.maxPP < 250.f);
+    EXPECT_TRUE(precisionSpam.starRating > forgivingSpam.starRating * 2.0f);
+    EXPECT_TRUE(precisionSpam.maxPP > forgivingSpam.maxPP * 4.0f);
+
+    // Top-1 Grief-like benchmark (1-2t, 11 CPS): capped cleanly near ~1100-1235 PP
+    std::vector<ActionWindow> griefActions;
+    griefActions.reserve(260);
+    for (uint32_t i = 0; i < 260; ++i) {
+        const uint16_t winT = (i % 3u == 0u) ? 1 : 2;
+        griefActions.push_back(ActionWindow{
+            .tick = i * 22u,
+            .xPos = static_cast<float>(i) * (12000.f / 260.f),
+            .isPress = true,
+            .windowTicks = winT,
+            .windowMs = static_cast<float>(winT) * static_cast<float>(1000.0 / PHYSICS_TPS),
+            .localCps = 11.0f,
+            .mode = PlayerMode::Wave,
+            .speedMult = 3.0f,
+            .isTransition = (i % 10u == 0u)
+        });
+    }
+    auto grief = engine.computeProfile(
+        griefActions,
+        StrainProfileMeta{.levelId = 99999902, .levelVersion = 1, .starsCount = 10, .levelLengthX = 12000.f}
+    );
+    EXPECT_TRUE(allFinite(grief));
+    EXPECT_TRUE(grief.maxPP >= 1050.f && grief.maxPP <= 1235.f);
+    EXPECT_TRUE(grief.starRating >= 11.5f && grief.starRating <= 14.5f);
+}
+
+GDPP_TEST(GdrExportRoundTripsThroughReplayProvider) {
+    std::vector<TickInput> original = {
+        TickInput{.tick = 42, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 68, .isPress = false, .isPlayer2 = false},
+        TickInput{.tick = 120, .isPress = true, .isPlayer2 = true},
+        TickInput{.tick = 155, .isPress = false, .isPlayer2 = true},
+        TickInput{.tick = 240, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 264, .isPress = false, .isPlayer2 = false}
+    };
+
+    std::string gdr = ReplayPathProvider::toGdrJson(original, "Leyak \"Test\"", 58225929, PHYSICS_TPS);
+    std::string err;
+    auto loaded = ReplayPathProvider::fromGdrJson(gdr, &err);
+    EXPECT_TRUE(loaded.valid());
+    EXPECT_EQ(loaded.inputs().size(), original.size());
+
+    for (size_t i = 0; i < original.size(); ++i) {
+        EXPECT_EQ(loaded.inputs()[i].tick, original[i].tick);
+        EXPECT_EQ(loaded.inputs()[i].isPress, original[i].isPress);
+        EXPECT_EQ(loaded.inputs()[i].isPlayer2, original[i].isPlayer2);
+    }
 }

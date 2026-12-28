@@ -265,6 +265,31 @@ namespace gdpp::core {
             });
         }
 
+        std::string escapeJsonString(std::string_view s) {
+            std::string out;
+            out.reserve(s.size() + 8);
+            for (char ch : s) {
+                unsigned char c = static_cast<unsigned char>(ch);
+                switch (ch) {
+                    case '"':  out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            out += ' ';
+                        } else {
+                            out += ch;
+                        }
+                        break;
+                }
+            }
+            return out;
+        }
+
     } // namespace
 
     PathResult BeamSearchSolver::computePath(
@@ -363,9 +388,16 @@ namespace gdpp::core {
 
                     bool usedInhuman = parent.inhumanUsed || !humanLegal;
 
-                    // Center-of-window preference: reward clearance from red hitboxes, mildly penalize spam toggles.
+                    // Center-of-window preference: reward clearance from red hitboxes and discourage unnecessary micro-spam.
                     float clearanceBonus = std::min(minClear, 45.f) * 0.18f;
-                    float togglePenalty = toggled ? (nextHold ? 1.2f : 0.4f) : 0.f;
+                    float togglePenalty = 0.f;
+                    if (toggled) {
+                        if (minClear > 18.f) {
+                            togglePenalty = nextHold ? 3.5f : 1.0f;
+                        } else {
+                            togglePenalty = nextHold ? 1.2f : 0.4f;
+                        }
+                    }
                     float inhumanPenalty = usedInhuman ? 120.f : 0.f;
                     float score = childState.x + clearanceBonus - togglePenalty - inhumanPenalty;
 
@@ -499,6 +531,45 @@ namespace gdpp::core {
             result.confidence = "failed";
         }
         return result;
+    }
+
+    std::string ReplayPathProvider::toGdrJson(
+        std::vector<TickInput> const& inputs,
+        std::string_view levelName,
+        int32_t levelId,
+        double framerate
+    ) {
+        std::vector<TickInput> sorted = inputs;
+        std::stable_sort(sorted.begin(), sorted.end(), [](TickInput const& a, TickInput const& b) {
+            if (a.tick != b.tick) return a.tick < b.tick;
+            if (a.isPlayer2 != b.isPlayer2) return !a.isPlayer2 && b.isPlayer2;
+            return a.isPress && !b.isPress;
+        });
+
+        const double fps = (std::isfinite(framerate) && framerate > 1.0) ? framerate : PHYSICS_TPS;
+        std::string json;
+        json.reserve(160 + sorted.size() * 48);
+        json += "{\n";
+        json += "  \"gameVersion\": 2.2091,\n";
+        json += "  \"framerate\": " + std::to_string(fps) + ",\n";
+        json += "  \"level\": {\n";
+        json += "    \"id\": " + std::to_string(levelId) + ",\n";
+        json += "    \"name\": \"" + escapeJsonString(levelName) + "\"\n";
+        json += "  },\n";
+        json += "  \"inputs\": [\n";
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            auto const& inp = sorted[i];
+            json += "    {\"frame\": ";
+            json += std::to_string(inp.tick);
+            json += ", \"btn\": 1, \"2p\": ";
+            json += inp.isPlayer2 ? "true" : "false";
+            json += ", \"down\": ";
+            json += inp.isPress ? "true" : "false";
+            json += (i + 1 < sorted.size()) ? "},\n" : "}\n";
+        }
+        json += "  ]\n";
+        json += "}\n";
+        return json;
     }
 
     ReplayPathProvider ReplayPathProvider::fromGdrJson(std::string_view jsonText, std::string* errorOut) {

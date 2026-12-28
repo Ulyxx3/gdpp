@@ -16,13 +16,21 @@ namespace gdpp::core {
             std::vector<TickInput> const& inputs,
             size_t actionIdx,
             uint32_t perturbedTick,
+            size_t pairedIdx,
+            uint32_t pairedTick,
             uint32_t horizonEndTick
         ) {
+            auto effectiveTick = [&](size_t idx) noexcept -> uint32_t {
+                if (idx == actionIdx) return perturbedTick;
+                if (idx == pairedIdx) return pairedTick;
+                return inputs[idx].tick;
+            };
+
             // Find first input at or after state.tick.
             size_t idx = 0;
             bool holding = state.wasHolding;
             while (idx < inputs.size()) {
-                uint32_t effTick = (idx == actionIdx) ? perturbedTick : inputs[idx].tick;
+                uint32_t effTick = effectiveTick(idx);
                 if (effTick < state.tick) {
                     if (!inputs[idx].isPlayer2) {
                         holding = inputs[idx].isPress;
@@ -35,7 +43,7 @@ namespace gdpp::core {
 
             while (state.tick < horizonEndTick) {
                 while (idx < inputs.size()) {
-                    uint32_t effTick = (idx == actionIdx) ? perturbedTick : inputs[idx].tick;
+                    uint32_t effTick = effectiveTick(idx);
                     if (effTick <= state.tick) {
                         if (!inputs[idx].isPlayer2) {
                             holding = inputs[idx].isPress;
@@ -113,12 +121,14 @@ namespace gdpp::core {
         bool holding = false;
 
         std::vector<bool> actionRecorded(inputs.size(), false);
+        std::vector<SimState> actionStates(inputs.size());
         actions.resize(inputs.size());
 
         for (uint32_t t = 0; t < maxTicks; ++t) {
             while (inputIdx < inputs.size() && inputs[inputIdx].tick <= state.tick) {
                 if (!actionRecorded[inputIdx]) {
                     actionRecorded[inputIdx] = true;
+                    actionStates[inputIdx] = state;
                     actions[inputIdx] = ActionWindow{
                         .tick = inputs[inputIdx].tick,
                         .xPos = state.x,
@@ -191,17 +201,54 @@ namespace gdpp::core {
             }
 
             const uint32_t origTick = inputs[i].tick;
+            const size_t noPair = inputs.size();
+
+            // Check paired neighbor release/press so spam inputs don't artificially clip each other to 1-3 ticks.
+            size_t nextSame = noPair;
+            size_t nextAfter = noPair;
+            for (size_t k = i + 1; k < inputs.size(); ++k) {
+                if (!inputs[k].isPlayer2) {
+                    if (nextSame == noPair) nextSame = k;
+                    else { nextAfter = k; break; }
+                }
+            }
+            size_t prevSame = noPair;
+            size_t prevBefore = noPair;
+            for (size_t k = i; k > 0; --k) {
+                if (!inputs[k - 1].isPlayer2) {
+                    if (prevSame == noPair) prevSame = k - 1;
+                    else { prevBefore = k - 1; break; }
+                }
+            }
+
+            const bool canShiftNextRelease = inputs[i].isPress && nextSame != noPair && !inputs[nextSame].isPress;
+            const bool canPullPrevRelease = inputs[i].isPress && prevSame != noPair && !inputs[prevSame].isPress;
+
             int32_t maxEarly = static_cast<int32_t>(std::min<uint32_t>(m_config.maxPerturbTicks, origTick));
             int32_t maxLate = static_cast<int32_t>(m_config.maxPerturbTicks);
 
-            // Prevent swapping ordering across adjacent same-player inputs.
-            if (i > 0 && !inputs[i - 1].isPlayer2) {
-                int32_t gap = static_cast<int32_t>(origTick) - static_cast<int32_t>(inputs[i - 1].tick) - 1;
-                maxEarly = std::min(maxEarly, std::max(0, gap));
+            // Prevent swapping ordering across adjacent same-player inputs (allowing paired release to shift).
+            if (prevSame != noPair) {
+                if (canPullPrevRelease) {
+                    int32_t prevLimit = (prevBefore != noPair)
+                        ? (static_cast<int32_t>(origTick) - static_cast<int32_t>(inputs[prevBefore].tick) - 2)
+                        : static_cast<int32_t>(origTick);
+                    maxEarly = std::min(maxEarly, std::max(0, prevLimit));
+                } else {
+                    int32_t gap = static_cast<int32_t>(origTick) - static_cast<int32_t>(inputs[prevSame].tick) - 1;
+                    maxEarly = std::min(maxEarly, std::max(0, gap));
+                }
             }
-            if (i + 1 < inputs.size() && !inputs[i + 1].isPlayer2) {
-                int32_t gap = static_cast<int32_t>(inputs[i + 1].tick) - static_cast<int32_t>(origTick) - 1;
-                maxLate = std::min(maxLate, std::max(0, gap));
+            if (nextSame != noPair) {
+                if (canShiftNextRelease) {
+                    int32_t nextLimit = (nextAfter != noPair)
+                        ? (static_cast<int32_t>(inputs[nextAfter].tick) - static_cast<int32_t>(origTick) - 2)
+                        : static_cast<int32_t>(m_config.maxPerturbTicks);
+                    maxLate = std::min(maxLate, std::max(0, nextLimit));
+                } else {
+                    int32_t gap = static_cast<int32_t>(inputs[nextSame].tick) - static_cast<int32_t>(origTick) - 1;
+                    maxLate = std::min(maxLate, std::max(0, gap));
+                }
             }
 
             const uint32_t rewindTarget = (origTick > static_cast<uint32_t>(maxEarly))
@@ -212,26 +259,58 @@ namespace gdpp::core {
             const uint32_t horizonEnd = origTick + m_config.lookaheadTicks;
 
             int32_t minSafe = 0;
+            bool hitLethalEarly = false;
             for (int32_t d = 1; d <= maxEarly; ++d) {
                 uint32_t pTick = origTick - static_cast<uint32_t>(d);
-                if (simulatePerturbed(level, cp, inputs, i, pTick, horizonEnd)) {
+                size_t pIdx = noPair;
+                uint32_t pReleaseTick = 0;
+                if (canPullPrevRelease && pTick <= inputs[prevSame].tick) {
+                    pIdx = prevSame;
+                    pReleaseTick = (pTick > 0) ? (pTick - 1u) : 0u;
+                }
+                if (simulatePerturbed(level, cp, inputs, i, pTick, pIdx, pReleaseTick, horizonEnd)) {
                     minSafe = -d;
                 } else {
+                    hitLethalEarly = true;
                     break;
                 }
             }
 
             int32_t maxSafe = 0;
+            bool hitLethalLate = false;
             for (int32_t d = 1; d <= maxLate; ++d) {
                 uint32_t pTick = origTick + static_cast<uint32_t>(d);
-                if (simulatePerturbed(level, cp, inputs, i, pTick, horizonEnd)) {
+                size_t pIdx = noPair;
+                uint32_t pReleaseTick = 0;
+                if (canShiftNextRelease && pTick >= inputs[nextSame].tick) {
+                    pIdx = nextSame;
+                    pReleaseTick = pTick + 1u;
+                }
+                if (simulatePerturbed(level, cp, inputs, i, pTick, pIdx, pReleaseTick, horizonEnd)) {
                     maxSafe = d;
                 } else {
+                    hitLethalLate = true;
                     break;
                 }
             }
 
-            aw.windowTicks = static_cast<uint16_t>(std::max(1, maxSafe - minSafe + 1));
+            // Credit physical clearance slack if perturbation hit a neighbor boundary without dying.
+            int32_t rawWindow = maxSafe - minSafe + 1;
+            if (actionRecorded[i] && (!hitLethalEarly || !hitLethalLate)) {
+                float dxPerTick = std::max(0.5f, PhysicsSim::horizontalSpeed(actionStates[i].speedMult) * PhysicsSim::DT);
+                float clearance = PhysicsSim::minHazardClearance(actionStates[i], level);
+                if (clearance > 6.f) {
+                    int32_t slackTicks = std::min<int32_t>(16, static_cast<int32_t>(std::floor((clearance - 4.f) / (dxPerTick * 2.5f))));
+                    if (!hitLethalEarly && maxEarly < static_cast<int32_t>(m_config.maxPerturbTicks)) {
+                        rawWindow += std::min(slackTicks, static_cast<int32_t>(m_config.maxPerturbTicks) - maxEarly);
+                    }
+                    if (!hitLethalLate && maxLate < static_cast<int32_t>(m_config.maxPerturbTicks)) {
+                        rawWindow += std::min(slackTicks, static_cast<int32_t>(m_config.maxPerturbTicks) - maxLate);
+                    }
+                }
+            }
+
+            aw.windowTicks = static_cast<uint16_t>(std::clamp(rawWindow, 1, static_cast<int32_t>(m_config.maxPerturbTicks) * 2 + 1));
             aw.windowMs = static_cast<float>(aw.windowTicks) * msPerTick;
             aw.localCps = computeLocalCps(inputs, i);
 
@@ -376,19 +455,28 @@ namespace gdpp::core {
 
                 // Estimate timing window in 240 TPS ticks from cluster width, speed, and vertical gap.
                 float winTicksF = 18.f;
-                if (span >= 55.f || clusterCount >= 3u) {
-                    winTicksF = 4.5f; // Triple spike / long hazard cluster
-                } else if (span >= 22.f || clusterCount == 2u) {
-                    winTicksF = 8.5f; // Double spike / paired hazards
-                }
-                if (gapY < 90.f) {
-                    float gapRatio = std::clamp((gapY - 22.f) / 68.f, 0.15f, 1.0f);
-                    winTicksF = std::min(winTicksF, 2.0f + 10.0f * gapRatio);
+                if (gapY >= 95.f) {
+                    if (span >= 55.f || clusterCount >= 3u) {
+                        winTicksF = 6.5f; // Ground triple spike in open space
+                    } else if (span >= 22.f || clusterCount == 2u) {
+                        winTicksF = 12.0f;
+                    } else {
+                        winTicksF = 18.0f;
+                    }
+                } else if (gapY >= 60.f) {
+                    float gapRatio = (gapY - 60.f) / 35.f;
+                    winTicksF = 5.0f + 7.0f * gapRatio;
+                    if (span >= 55.f || clusterCount >= 3u) {
+                        winTicksF = std::min(winTicksF, 4.5f);
+                    }
+                } else {
+                    float gapRatio = std::clamp((gapY - 22.f) / 38.f, 0.1f, 1.0f);
+                    winTicksF = 1.5f + 3.5f * gapRatio;
                 }
                 if (isMini) {
                     winTicksF *= 0.88f;
                 }
-                winTicksF /= std::pow(speedFactor, 0.45f);
+                winTicksF /= std::pow(speedFactor, 0.40f);
                 uint16_t winTicks = static_cast<uint16_t>(std::clamp(std::lround(winTicksF), 1l, 28l));
 
                 // Recompute tick at midX
@@ -426,19 +514,37 @@ namespace gdpp::core {
                 flushCluster();
                 if (obj->x <= startX) continue;
                 float dxPerTick = PhysicsSim::horizontalSpeed(speedMult) * PhysicsSim::DT;
-                float orbSpan = std::max(24.f, obj->circleRadius * 2.f * std::max(obj->scaleX, obj->scaleY));
+                float orbSpan = std::max(28.f, obj->circleRadius * 2.f * std::max(obj->scaleX, obj->scaleY));
                 float rawWin = orbSpan / std::max(0.4f, dxPerTick);
+                const float gapY = estimateVerticalGap(i, obj->x, obj->y);
 
-                // Tighten window if hazards sit within ±65 units of the orb.
+                // Count only corridor-level hazards near the orb vertically (±75 u), ignoring distant deco.
                 uint32_t nearbyHazards = 0;
                 for (size_t k = i; k > 0 && sorted[k - 1u]->x >= obj->x - 65.f; --k) {
-                    if (sorted[k - 1u]->category == ObjectCategory::Hazard) ++nearbyHazards;
+                    auto const* o = sorted[k - 1u];
+                    if (o->category == ObjectCategory::Hazard && std::fabs(o->y - obj->y) <= 75.f) {
+                        ++nearbyHazards;
+                    }
                 }
                 for (size_t k = i + 1; k < sorted.size() && sorted[k]->x <= obj->x + 65.f; ++k) {
-                    if (sorted[k]->category == ObjectCategory::Hazard) ++nearbyHazards;
+                    auto const* o = sorted[k];
+                    if (o->category == ObjectCategory::Hazard && std::fabs(o->y - obj->y) <= 75.f) {
+                        ++nearbyHazards;
+                    }
                 }
-                if (nearbyHazards >= 2u) rawWin *= 0.45f;
-                else if (nearbyHazards == 1u) rawWin *= 0.72f;
+
+                // Wide orb-spam corridors stay forgiving; only narrow precision gaps shrink toward 2-5 ticks.
+                if (gapY >= 90.f) {
+                    rawWin = std::clamp(rawWin, 9.0f, 18.0f);
+                } else if (gapY >= 60.f) {
+                    if (nearbyHazards >= 2u && gapY < 80.f) {
+                        rawWin = std::min(rawWin * 0.58f, 6.5f);
+                    } else {
+                        rawWin = std::clamp(rawWin, 6.5f, 14.0f);
+                    }
+                } else {
+                    rawWin = (nearbyHazards >= 2u) ? std::min(rawWin * 0.42f, 3.5f) : std::min(rawWin * 0.60f, 5.0f);
+                }
 
                 uint16_t winTicks = static_cast<uint16_t>(std::clamp(std::lround(rawWin), 2l, 18l));
                 actions.push_back(ActionWindow{
@@ -480,6 +586,28 @@ namespace gdpp::core {
             }
         }
         flushCluster();
+
+        // Deduplicate synthesized fallback actions closer than 12 ticks (20 CPS ceiling) so
+        // overlapping deco hazards + orbs at near-identical X don't inflate fake CPS.
+        if (actions.size() > 1) {
+            std::sort(actions.begin(), actions.end(), [](ActionWindow const& a, ActionWindow const& b) {
+                return a.tick < b.tick;
+            });
+            std::vector<ActionWindow> deduped;
+            deduped.reserve(actions.size());
+            for (auto const& a : actions) {
+                if (!deduped.empty() && a.tick >= deduped.back().tick && (a.tick - deduped.back().tick) < 12u) {
+                    if (a.windowTicks < deduped.back().windowTicks) {
+                        deduped.back().windowTicks = a.windowTicks;
+                        deduped.back().windowMs = a.windowMs;
+                    }
+                    deduped.back().isTransition = deduped.back().isTransition || a.isTransition;
+                } else {
+                    deduped.push_back(a);
+                }
+            }
+            actions = std::move(deduped);
+        }
 
         // Compute local CPS across synthesized actions (max of 1.0s & 0.5s centered windows).
         uint16_t tightest = std::numeric_limits<uint16_t>::max();

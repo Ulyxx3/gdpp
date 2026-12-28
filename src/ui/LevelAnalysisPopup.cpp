@@ -1,4 +1,5 @@
 #include "LevelAnalysisPopup.hpp"
+#include "ClickEditorPopup.hpp"
 
 #include "core/LevelData.hpp"
 #include "core/PathProvider.hpp"
@@ -18,6 +19,22 @@
 using namespace geode::prelude;
 
 namespace gdpp::ui {
+
+    namespace {
+        std::string sanitizeFilename(std::string const& s) {
+            std::string out;
+            out.reserve(s.size());
+            for (char ch : s) {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+                    out += ch;
+                } else if (ch == ' ') {
+                    out += '_';
+                }
+            }
+            return out.empty() ? "level" : out;
+        }
+    } // namespace
 
     LevelAnalysisPopup* LevelAnalysisPopup::create(
         GJGameLevel* level,
@@ -47,7 +64,7 @@ namespace gdpp::ui {
         ProfileCallback onProfileUpdated,
         ActionCallback onPlayPP
     ) {
-        if (!Popup::init(396.f, 258.f)) {
+        if (!Popup::init(412.f, 264.f)) {
             return false;
         }
 
@@ -99,23 +116,37 @@ namespace gdpp::ui {
         m_statusLabel->setPosition({size.width * 0.5f, 41.f});
         m_mainLayer->addChild(m_statusLabel);
 
-        // Bottom action menu
+        // Bottom action menu (5 compact buttons)
         auto* btnMenu = CCMenu::create();
         btnMenu->setPosition({size.width * 0.5f, 22.f});
 
-        auto* rescanSpr = ButtonSprite::create("Rescan", 84, true, "bigFont.fnt", "GJ_button_05.png", 26.f, 0.45f);
+        auto* rescanSpr = ButtonSprite::create("Rescan", 66, true, "bigFont.fnt", "GJ_button_05.png", 24.f, 0.36f);
         auto* rescanBtn = CCMenuItemSpriteExtra::create(rescanSpr, this, menu_selector(LevelAnalysisPopup::onRescanPressed));
-        rescanBtn->setPosition({-112.f, 0.f});
+        rescanBtn->setPosition({-152.f, 0.f});
         btnMenu->addChild(rescanBtn);
 
-        auto* replaySpr = ButtonSprite::create("Load Replay", 104, true, "bigFont.fnt", "GJ_button_04.png", 26.f, 0.42f);
+        auto* replaySpr = ButtonSprite::create("Load Replay", 78, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.31f);
         auto* replayBtn = CCMenuItemSpriteExtra::create(replaySpr, this, menu_selector(LevelAnalysisPopup::onLoadReplayPressed));
-        replayBtn->setPosition({0.f, 0.f});
+        replayBtn->setPosition({-78.f, 0.f});
         btnMenu->addChild(replayBtn);
 
-        auto* playSpr = ButtonSprite::create("Play PP", 84, true, "bigFont.fnt", "GJ_button_01.png", 26.f, 0.45f);
+        auto* exportSpr = ButtonSprite::create("Export .gdr", 74, true, "bigFont.fnt", "GJ_button_05.png", 24.f, 0.32f);
+        auto* exportBtn = CCMenuItemSpriteExtra::create(exportSpr, this, menu_selector(LevelAnalysisPopup::onExportReplayPressed));
+        exportBtn->setPosition({0.f, 0.f});
+        btnMenu->addChild(exportBtn);
+
+        auto* editSpr = ButtonSprite::create("Edit Clicks", 74, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.32f);
+        auto* editBtn = CCMenuItemSpriteExtra::create(editSpr, this, menu_selector(LevelAnalysisPopup::onEditClicksPressed));
+        editBtn->setPosition({78.f, 0.f});
+        btnMenu->addChild(editBtn);
+
+        const bool isRated = level && level->m_stars.value() > 0;
+        auto* playSpr = ButtonSprite::create(
+            isRated ? "Play PP" : "Practice", 66, true, "bigFont.fnt",
+            isRated ? "GJ_button_01.png" : "GJ_button_04.png", 24.f, 0.35f
+        );
         auto* playBtn = CCMenuItemSpriteExtra::create(playSpr, this, menu_selector(LevelAnalysisPopup::onPlayPPPressed));
-        playBtn->setPosition({112.f, 0.f});
+        playBtn->setPosition({152.f, 0.f});
         btnMenu->addChild(playBtn);
 
         m_mainLayer->addChild(btnMenu);
@@ -148,9 +179,16 @@ namespace gdpp::ui {
         }
 
         auto const& p = *m_profile;
+        const bool isRated = m_level && m_level->m_stars.value() > 0;
         m_starLabel->setString(fmt::format("{:.2f} *", p.starRating).c_str());
         m_starLabel->setColor(DifficultyGraphNode::starRatingColor(p.starRating));
-        m_ppLabel->setString(fmt::format("Max PP: {:.1f}", p.maxPP).c_str());
+        if (isRated) {
+            m_ppLabel->setString(fmt::format("Max PP: {:.1f}", p.maxPP).c_str());
+            m_ppLabel->setColor({255, 255, 255});
+        } else {
+            m_ppLabel->setString("Unrated (No Ranked PP)");
+            m_ppLabel->setColor({200, 206, 218});
+        }
 
         float minMs = static_cast<float>(p.minWindowTicks) * static_cast<float>(1000.0 / gdpp::core::PHYSICS_TPS);
         m_statsLine1->setString(fmt::format(
@@ -199,7 +237,14 @@ namespace gdpp::ui {
             return;
         }
 
-        std::string decompressed = cocos2d::ZipUtils::decompressString(rawLevelString, true, 0);
+        std::string decompressed;
+        if (rawLevelString.rfind("kS", 0) == 0 ||
+            rawLevelString.rfind("kA", 0) == 0 ||
+            rawLevelString.find(';') != std::string::npos) {
+            decompressed = rawLevelString;
+        } else {
+            decompressed = cocos2d::ZipUtils::decompressString(rawLevelString, true, 0);
+        }
         if (decompressed.empty()) {
             FLAlertLayer::create("Load Replay", "<cr>Failed to decompress level data.</c>", "OK")->show();
             return;
@@ -216,6 +261,7 @@ namespace gdpp::ui {
         auto cancelFlag = m_cancelFlag;
         const int32_t levelId = m_level->m_levelID.value();
         const int32_t levelVersion = m_level->m_levelVersion;
+        const int32_t starsCount = m_level->m_stars.value();
         std::string levelName = m_level->m_levelName;
 
         geode::async::spawn(
@@ -224,7 +270,7 @@ namespace gdpp::ui {
                 {Mod::get()->getSaveDir(), {std::move(filter)}}
             ),
             [selfRef, cancelFlag, decompressed = std::move(decompressed), levelId, levelVersion,
-             levelName = std::move(levelName)](
+             starsCount, levelName = std::move(levelName)](
                 geode::utils::file::PickResult res
             ) mutable {
                 if (!res) {
@@ -253,7 +299,7 @@ namespace gdpp::ui {
 
                 std::string jsonText = std::move(jsonRes).unwrap();
                 std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
-                             jsonText = std::move(jsonText), levelId, levelVersion,
+                             jsonText = std::move(jsonText), levelId, levelVersion, starsCount,
                              levelName = std::move(levelName)]() mutable {
                     gdpp::core::LevelData levelData;
                     auto parseRes = levelData.parseDecompressed(decompressed);
@@ -297,10 +343,12 @@ namespace gdpp::ui {
                     gdpp::core::StrainProfileMeta meta{
                         .levelId = levelId,
                         .levelVersion = levelVersion,
+                        .starsCount = starsCount,
                         .levelLengthX = levelData.levelEndX,
                         .usedMacroFallback = true,
                         .inhumanFlag = false,
-                        .solverConfidence = pathRes.confidence
+                        .solverConfidence = pathRes.confidence,
+                        .sourceInputs = std::move(pathRes.inputs)
                     };
                     auto profile = strain.computeProfile(std::move(winRes.actions), meta);
 
@@ -320,6 +368,94 @@ namespace gdpp::ui {
                 }).detach();
             }
         );
+    }
+
+    void LevelAnalysisPopup::onExportReplayPressed(CCObject* /*sender*/) {
+        if (!m_profile.has_value() || m_profile->scannedInputs.empty()) {
+            FLAlertLayer::create(
+                "Export Replay",
+                "No scanned click inputs are cached yet.\n\nClick <cy>Rescan</c> or <cj>Load Replay</c> first.",
+                "OK"
+            )->show();
+            return;
+        }
+
+        const int32_t levelId = m_level ? m_level->m_levelID.value() : m_profile->levelId;
+        const std::string levelName = m_level ? m_level->m_levelName : fmt::format("level_{}", levelId);
+        std::string gdrJson = gdpp::core::ReplayPathProvider::toGdrJson(
+            m_profile->scannedInputs,
+            levelName,
+            levelId,
+            gdpp::core::PHYSICS_TPS
+        );
+
+        geode::utils::file::FilePickOptions::Filter filter;
+        filter.description = "GD Replay JSON (*.gdr, *.json)";
+        filter.files.insert("*.gdr");
+        filter.files.insert("*.json");
+
+        std::filesystem::path defaultPath = Mod::get()->getSaveDir()
+            / fmt::format("gdpp_{}.gdr", sanitizeFilename(levelName));
+
+        WeakRef<LevelAnalysisPopup> selfRef = this;
+        geode::async::spawn(
+            geode::utils::file::pick(
+                geode::utils::file::PickMode::SaveFile,
+                {std::move(defaultPath), {std::move(filter)}}
+            ),
+            [selfRef, gdrJson = std::move(gdrJson)](geode::utils::file::PickResult res) mutable {
+                if (!res) {
+                    return;
+                }
+                auto pathOpt = std::move(res).unwrapOr(std::nullopt);
+                if (!pathOpt.has_value()) {
+                    return;
+                }
+                auto path = std::move(pathOpt).value();
+                auto writeRes = geode::utils::file::writeStringSafe(path, gdrJson);
+                if (!writeRes) {
+                    FLAlertLayer::create(
+                        "Export Failed",
+                        fmt::format("{}", writeRes.unwrapErr()),
+                        "OK"
+                    )->show();
+                    return;
+                }
+                if (auto self = selfRef.lock()) {
+                    if (self->m_statusLabel) {
+                        self->m_statusLabel->setColor({115, 245, 150});
+                        self->m_statusLabel->setString(fmt::format("Exported to {}", path.filename().string()).c_str());
+                    }
+                }
+            }
+        );
+    }
+
+    void LevelAnalysisPopup::onEditClicksPressed(CCObject* /*sender*/) {
+        if (!m_profile.has_value()) {
+            FLAlertLayer::create(
+                "Edit Clicks",
+                "Scan the level or load a replay first before editing clicks.",
+                "OK"
+            )->show();
+            return;
+        }
+        WeakRef<LevelAnalysisPopup> selfRef = this;
+        auto* editor = ClickEditorPopup::create(
+            m_level,
+            *m_profile,
+            [selfRef](gdpp::core::LevelDifficultyProfile const& updated) {
+                if (auto self = selfRef.lock()) {
+                    self->updateProfile(updated);
+                    if (self->m_onProfileUpdated) {
+                        self->m_onProfileUpdated(updated);
+                    }
+                }
+            }
+        );
+        if (editor) {
+            editor->show();
+        }
     }
 
     void LevelAnalysisPopup::onPlayPPPressed(CCObject* sender) {

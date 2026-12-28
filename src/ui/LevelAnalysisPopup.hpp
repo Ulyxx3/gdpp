@@ -40,6 +40,8 @@ namespace gdpp::ui {
         void onExit() override;
         void onRescanPressed(cocos2d::CCObject* sender);
         void onLoadReplayPressed(cocos2d::CCObject* sender);
+        void onExportReplayPressed(cocos2d::CCObject* sender);
+        void onEditClicksPressed(cocos2d::CCObject* sender);
         void onPlayPPPressed(cocos2d::CCObject* sender);
 
         void refreshStatsLabels();

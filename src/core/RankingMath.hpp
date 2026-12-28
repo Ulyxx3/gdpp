@@ -10,6 +10,7 @@
 namespace gdpp::core {
 
     constexpr double PP_WEIGHT_DECAY = 0.95;
+    constexpr float MAX_CALIBRATED_PP = 1300.f;
 
     struct ScoreSubmissionPayload {
         int32_t levelId = 0;
@@ -22,6 +23,8 @@ namespace gdpp::core {
         float noclipMisses = 0.f;
         float progressPct = 0.f;
         bool isRankedEligible = false;
+        bool isRated = true;
+        int32_t starsCount = 10;
     };
 
     struct ScoreValidationResult {

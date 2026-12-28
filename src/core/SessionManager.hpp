@@ -19,7 +19,7 @@ namespace gdpp::core {
         SessionManager() = default;
 
         /// @brief Arms PP Mode for the next PlayLayer::init matching `levelId`.
-        void armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName = {});
+        void armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName = {}, int32_t starsCount = 0);
 
         /// @brief Clears any armed request without affecting an active session.
         void disarm();
@@ -40,7 +40,8 @@ namespace gdpp::core {
         void beginSession(
             int32_t levelId,
             int32_t levelVersion,
-            std::optional<LevelDifficultyProfile> profile = std::nullopt
+            std::optional<LevelDifficultyProfile> profile = std::nullopt,
+            std::optional<int32_t> starsCountOverride = std::nullopt
         );
 
         /// @brief Resets per-attempt counters and rising-edge tracking while keeping Safe Mode enforced.
@@ -86,6 +87,8 @@ namespace gdpp::core {
         bool m_armed = false;
         int32_t m_armedLevelId = 0;
         int32_t m_armedLevelVersion = 0;
+        int32_t m_armedStarsCount = 0;
+        bool m_hasArmedStars = false;
         std::string m_levelName;
 
         bool m_wouldDieTick = false;

@@ -20,14 +20,22 @@ namespace {
     constexpr float TINT_FADE_DURATION = 0.35f;
 
     gdpp::core::RunIntegrityStatus evaluateIntegrity(PlayLayer* pl) {
-        if (!Mod::get()->getSettingValue<bool>("enforce-anticheat")) {
-            return gdpp::core::RunIntegrityStatus{};
+        gdpp::core::RunIntegrityStatus status;
+        // Rated-only rule is ALWAYS enforced even when enforce-anticheat is disabled.
+        if (!pl || !pl->m_level || pl->m_level->m_stars.value() <= 0) {
+            status.addViolation("UnratedLevel");
         }
-        auto status = gdpp::bridge::EclipseBridge::checkRunIntegrity();
-        if (pl->m_isPracticeMode) {
+        if (!Mod::get()->getSettingValue<bool>("enforce-anticheat")) {
+            return status;
+        }
+        auto eclipseStatus = gdpp::bridge::EclipseBridge::checkRunIntegrity();
+        for (auto const& v : eclipseStatus.violations) {
+            status.addViolation(v);
+        }
+        if (pl && pl->m_isPracticeMode) {
             status.addViolation("Practice mode active");
         }
-        if (pl->m_startPosObject != nullptr) {
+        if (pl && pl->m_startPosObject != nullptr) {
             status.addViolation("Started from StartPos");
         }
         return status;
@@ -92,7 +100,7 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
 
         gdpp::bridge::EclipseBridge::beginPPRunSync();
 
-        session.beginSession(levelId, level->m_levelVersion);
+        session.beginSession(levelId, level->m_levelVersion, std::nullopt, level->m_stars.value());
         session.resetAttempt(evaluateIntegrity(this));
 
         if (Mod::get()->getSettingValue<bool>("noclip-tint") && m_uiLayer) {

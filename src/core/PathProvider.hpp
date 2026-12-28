@@ -79,6 +79,14 @@ namespace gdpp::core {
         [[nodiscard]] static ReplayPathProvider fromGdrJson(std::string_view jsonText, std::string* errorOut = nullptr);
         [[nodiscard]] static ReplayPathProvider fromNandlOrFwcJson(std::string_view jsonText, std::string* errorOut = nullptr);
 
+        /// @brief Serializes a tick-input sequence to standard GDR JSON for export / inspection in GD/Eclipse.
+        [[nodiscard]] static std::string toGdrJson(
+            std::vector<TickInput> const& inputs,
+            std::string_view levelName = "",
+            int32_t levelId = 0,
+            double framerate = PHYSICS_TPS
+        );
+
         [[nodiscard]] bool valid() const noexcept { return m_parseOk; }
         [[nodiscard]] std::vector<TickInput> const& inputs() const noexcept { return m_inputs; }
 

@@ -35,24 +35,37 @@ namespace gdpp::core {
             return 1.30;
         }
 
+        double precisionTightness(uint16_t windowTicks) noexcept {
+            const double wTicks = std::max(1.0, static_cast<double>(windowTicks));
+            return 1.0 / (1.0 + std::pow(wTicks / 5.2, 2.0));
+        }
+
     } // namespace
 
     float StrainEngine::computeActionInjection(ActionWindow const& action) const noexcept {
         constexpr double SQRT2 = 1.41421356237309504880;
         const double msPerTick = 1000.0 / PHYSICS_TPS;
-        const double windowMs = std::max(1.0, static_cast<double>(action.windowTicks)) * msPerTick;
+        const double wTicks = std::max(1.0, static_cast<double>(action.windowTicks));
+        const double windowMs = wTicks * msPerTick;
         const double sigmaMs = std::max(1.0, static_cast<double>(m_config.humanSigmaMs));
 
-        // Complementary error-function / normal-distribution pass probability kernel.
+        // Precision-first kernel: narrow 1-4 tick gaps dominate over raw CPS.
+        const double prec = precisionTightness(action.windowTicks);
         const double pPass = std::erf(windowMs / (2.0 * SQRT2 * sigmaMs));
-        const double kWin = std::max(0.05, std::pow(1.0 / std::max(0.04, pPass), 0.58) - 0.85);
+        const double baseWin = std::max(0.10, std::pow(1.0 / std::max(0.04, pPass), 0.68) - 0.80);
+        const double kWin = baseWin * (0.35 + 1.45 * prec);
 
+        // Couple CPS strongly to window tightness: forgiving high-CPS spam is attenuated,
+        // while tight precision spam compounds sharply.
         const double cps = std::max(0.0, static_cast<double>(safeFinite(action.localCps)));
-        const double kCps = 1.0 + 0.12 * std::pow(std::max(0.0, cps - 3.5), 1.15);
+        const double cpsExcess = std::max(0.0, cps - 3.5);
+        const double kCps = 1.0
+            + 0.10 * std::log1p(cpsExcess * 0.45)
+            + 0.55 * prec * std::pow(cpsExcess / 6.0, 0.85);
 
         const double kMode = modeMultiplier(action.mode);
         const double kSpeed = speedMultiplier(safeFinite(action.speedMult, 1.0f));
-        const double kTrans = action.isTransition ? 1.18 : 1.00;
+        const double kTrans = action.isTransition ? 1.14 : 1.00;
 
         // Tight releases (e.g. wave/ship/robot micro-releases) carry near-full weight; wide releases scale down.
         const double kRelease = action.isPress ? 1.00 : (action.windowTicks <= 4 ? 0.90 : 0.70);
@@ -68,7 +81,8 @@ namespace gdpp::core {
         LevelDifficultyProfile profile;
         profile.levelId = meta.levelId;
         profile.levelVersion = meta.levelVersion;
-        profile.schemaVersion = 1;
+        profile.schemaVersion = PROFILE_SCHEMA_VERSION;
+        profile.starsCount = meta.starsCount;
         profile.usedMacroFallback = meta.usedMacroFallback;
         profile.inhumanFlag = meta.inhumanFlag;
         profile.solverConfidence = meta.solverConfidence;
@@ -111,7 +125,9 @@ namespace gdpp::core {
 
         for (auto& action : actions) {
             const double dtSec = static_cast<double>(action.tick - prevTick) / PHYSICS_TPS;
-            runningStrain = runningStrain * std::pow(decayBase, std::max(0.0, dtSec))
+            const double prec = precisionTightness(action.windowTicks);
+            const double effDecay = std::pow(decayBase, 1.0 + 1.2 * (1.0 - prec));
+            runningStrain = runningStrain * std::pow(effDecay, std::max(0.0, dtSec))
                 + static_cast<double>(computeActionInjection(action));
             action.strainValue = safeFinite(static_cast<float>(runningStrain));
             prevTick = action.tick;
@@ -180,7 +196,7 @@ namespace gdpp::core {
         profile.peakStrain = safeFinite(peakStrain);
         profile.spamBucketCount = spamCount;
 
-        // 3. osu! ppv2-style weighted strain sum -> calibrated Star Rating & Max PP.
+        // 3. osu! ppv2-style weighted strain sum -> recalibrated Star Rating & ~1200 PP Top-1 ceiling.
         std::sort(sortedStrains.begin(), sortedStrains.end(), std::greater<float>());
         double weightedDifficulty = 0.0;
         double weight = 1.0;
@@ -190,11 +206,14 @@ namespace gdpp::core {
         }
 
         const double starRating = (weightedDifficulty > 0.0)
-            ? 1.65 * std::pow(weightedDifficulty, 0.31)
+            ? 2.05 * std::pow(weightedDifficulty, 0.275)
             : 0.0;
-        const double lengthBonus = 0.85 + 0.15 * std::min(1.5, static_cast<double>(activeBucketCount) / 60.0);
-        const double maxPP = (starRating > 0.0)
-            ? 6.2 * std::pow(starRating, 2.25) * lengthBonus
+        const double lengthBonus = 0.88 + 0.12 * std::min(1.3, static_cast<double>(activeBucketCount) / 65.0);
+        const double rawPP = (starRating > 0.0)
+            ? 4.6 * std::pow(starRating, 2.38) * lengthBonus
+            : 0.0;
+        const double maxPP = (rawPP > 0.0)
+            ? 1235.0 * std::tanh(rawPP / 1235.0)
             : 0.0;
 
         profile.starRating = safeFinite(static_cast<float>(starRating));
@@ -347,6 +366,35 @@ namespace gdpp::core {
                 .ppWeight = safeFinite(cpWeight)
             });
         }
+
+        // Cache local-only actions and source inputs for Export Replay & Click Editor.
+        if (!meta.sourceInputs.empty()) {
+            profile.scannedInputs = meta.sourceInputs;
+        } else {
+            profile.scannedInputs.reserve(actions.size() * 2u);
+            for (size_t i = 0; i < actions.size(); ++i) {
+                auto const& a = actions[i];
+                profile.scannedInputs.push_back(TickInput{
+                    .tick = a.tick,
+                    .isPress = a.isPress,
+                    .isPlayer2 = false
+                });
+                if (a.isPress) {
+                    uint32_t relTick = a.tick + 8u;
+                    if (i + 1u < actions.size() && actions[i + 1u].tick > a.tick + 1u) {
+                        relTick = std::min(relTick, actions[i + 1u].tick - 1u);
+                    }
+                    if (relTick > a.tick) {
+                        profile.scannedInputs.push_back(TickInput{
+                            .tick = relTick,
+                            .isPress = false,
+                            .isPlayer2 = false
+                        });
+                    }
+                }
+            }
+        }
+        profile.scannedActions = std::move(actions);
 
         return profile;
     }

@@ -36,6 +36,7 @@ namespace gdpp::ui {
         void populateGlobal(gdpp::net::GlobalLeaderboardResult const& data);
         void populateLevel(std::vector<gdpp::core::PlayerPPScore> const& rows);
         void updateTabButtons();
+        void rebuildColumnHeaders();
 
     private:
         Tab m_tab = Tab::Global;
@@ -45,7 +46,7 @@ namespace gdpp::ui {
 
         CCMenuItemSpriteExtra* m_globalTabBtn = nullptr;
         CCMenuItemSpriteExtra* m_levelTabBtn = nullptr;
-        cocos2d::CCLabelBMFont* m_headerLabel = nullptr;
+        cocos2d::CCNode* m_headerRow = nullptr;
         cocos2d::CCLabelBMFont* m_statusLabel = nullptr;
         cocos2d::CCLabelBMFont* m_selfBarLabel = nullptr;
         geode::ScrollLayer* m_scroll = nullptr;

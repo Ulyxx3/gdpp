@@ -64,6 +64,7 @@ if (GDPP_BUILD_MOD)
         src/net/SupabaseClient.cpp
         src/ui/DifficultyGraphNode.cpp
         src/ui/LevelAnalysisPopup.cpp
+        src/ui/ClickEditorPopup.cpp
         src/ui/PPHudLayer.cpp
         src/ui/RunResultsPopup.cpp
         src/ui/LeaderboardPopup.cpp

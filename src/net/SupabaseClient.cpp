@@ -85,6 +85,7 @@ namespace gdpp::net {
             p.levelId = static_cast<int32_t>(row["level_id"].asInt().unwrapOr(0));
             p.levelVersion = static_cast<int32_t>(row["level_version"].asInt().unwrapOr(0));
             p.schemaVersion = static_cast<uint32_t>(row["schema_version"].asInt().unwrapOr(1));
+            p.starsCount = static_cast<int32_t>(row["stars_count"].asInt().unwrapOr(0));
             p.starRating = static_cast<float>(row["star_rating"].asDouble().unwrapOr(0.0));
             p.maxPP = static_cast<float>(row["max_pp"].asDouble().unwrapOr(0.0));
             p.peakStrain = static_cast<float>(row["peak_strain"].asDouble().unwrapOr(0.0));
@@ -171,6 +172,8 @@ namespace gdpp::net {
                 {"level_version", profile.levelVersion},
                 {"level_name", levelName},
                 {"schema_version", profile.schemaVersion},
+                {"stars_count", profile.starsCount},
+                {"is_rated", profile.isRated()},
                 {"star_rating", profile.starRating},
                 {"max_pp", profile.maxPP},
                 {"peak_strain", profile.peakStrain},

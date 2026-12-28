@@ -1,7 +1,7 @@
 #include "ui/LeaderboardPopup.hpp"
 
-#include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/modify/MenuLayer.hpp>
+#include <Geode/ui/BasedButtonSprite.hpp>
 
 using namespace geode::prelude;
 
@@ -12,8 +12,13 @@ class $modify(GDPPMenuLayer, MenuLayer) {
         }
 
         if (auto* bottomMenu = this->getChildByID("bottom-menu")) {
-            auto* spr = ButtonSprite::create("PP", 32, true, "goldFont.fnt", "GJ_button_05.png", 32.f, 0.55f);
-            spr->setScale(0.82f);
+            auto* label = CCLabelBMFont::create("PP", "goldFont.fnt");
+            label->setScale(0.76f);
+            auto* spr = CircleButtonSprite::create(
+                label,
+                CircleBaseColor::Green,
+                CircleBaseSize::MediumAlt
+            );
             auto* btn = CCMenuItemSpriteExtra::create(
                 spr,
                 this,

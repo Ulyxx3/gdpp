@@ -92,16 +92,19 @@ namespace gdpp::core {
     }
 
     ScoreValidationResult validateScorePayload(ScoreSubmissionPayload const& payload) {
+        if (!payload.isRated || payload.starsCount <= 0) {
+            return {false, "Unrated levels are not eligible for ranked PP"};
+        }
         if (!payload.isRankedEligible) {
             return {false, "Run is not RankedEligible"};
         }
         if (payload.levelId <= 0 || payload.levelVersion < 0) {
             return {false, "Invalid level ID or version"};
         }
-        if (!std::isfinite(payload.earnedPP) || payload.earnedPP < 0.f) {
+        if (!std::isfinite(payload.earnedPP) || payload.earnedPP < 0.f || payload.earnedPP > MAX_CALIBRATED_PP) {
             return {false, "Invalid earned PP value"};
         }
-        if (!std::isfinite(payload.maxPP) || payload.maxPP < 0.f || payload.maxPP > 5000.f) {
+        if (!std::isfinite(payload.maxPP) || payload.maxPP < 0.f || payload.maxPP > MAX_CALIBRATED_PP) {
             return {false, "Invalid max PP bound"};
         }
         if (payload.earnedPP > payload.maxPP + 0.5f) {

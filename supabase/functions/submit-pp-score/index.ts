@@ -13,6 +13,7 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 const ARGON_VALIDATE_URL = "https://argon.globed.dev/v2/token/validate";
+const MAX_CALIBRATED_PP = 1300;
 
 function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -127,10 +128,10 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // 2. Verify level profile exists and check earned_pp <= max_pp + 0.5 anti-tamper bound.
+  // 2. Verify level profile exists, is Rated (stars > 0), and check calibrated PP anti-tamper bounds.
   const { data: levelProfile, error: levelErr } = await supabase
     .from("level_profiles")
-    .select("level_id, level_version, level_name, star_rating, max_pp")
+    .select("level_id, level_version, level_name, schema_version, stars_count, is_rated, star_rating, max_pp")
     .eq("level_id", level_id)
     .eq("level_version", level_version)
     .maybeSingle();
@@ -140,6 +141,18 @@ Deno.serve(async (req: Request) => {
   }
   if (!levelProfile) {
     return jsonResponse({ ok: false, error: "Level profile not found; scan/upload level first" }, 404);
+  }
+  if (!levelProfile.is_rated || Number(levelProfile.stars_count ?? 0) <= 0) {
+    return jsonResponse(
+      { ok: false, error: "Ranked PP is only awarded on Rated levels (stars > 0)" },
+      403,
+    );
+  }
+  if (earned_pp > MAX_CALIBRATED_PP) {
+    return jsonResponse(
+      { ok: false, error: `earned_pp (${earned_pp}) exceeds calibrated max PP ceiling (${MAX_CALIBRATED_PP})` },
+      400,
+    );
   }
 
   if (earned_pp > Number(levelProfile.max_pp) + 0.5) {

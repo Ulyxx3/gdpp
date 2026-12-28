@@ -13,6 +13,8 @@
 #include <Geode/loader/Loader.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -38,11 +40,19 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
     }
 
     void applyProfileToUI(gdpp::core::LevelDifficultyProfile const& profile) {
+        const bool isRated = m_level && m_level->m_stars.value() > 0;
         if (m_fields->m_ratingBadge) {
-            m_fields->m_ratingBadge->setString(
-                fmt::format("{:.1f}* | {:.0f} PP", profile.starRating, profile.maxPP).c_str()
-            );
-            m_fields->m_ratingBadge->setColor(gdpp::ui::DifficultyGraphNode::starRatingColor(profile.starRating));
+            if (isRated) {
+                m_fields->m_ratingBadge->setString(
+                    fmt::format("{:.1f}* | {:.0f} PP", profile.starRating, profile.maxPP).c_str()
+                );
+                m_fields->m_ratingBadge->setColor(gdpp::ui::DifficultyGraphNode::starRatingColor(profile.starRating));
+            } else {
+                m_fields->m_ratingBadge->setString(
+                    fmt::format("{:.1f}* | Unrated", profile.starRating).c_str()
+                );
+                m_fields->m_ratingBadge->setColor({190, 198, 212});
+            }
         }
         if (m_fields->m_miniGraph) {
             m_fields->m_miniGraph->setProfile(profile);
@@ -62,50 +72,79 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         }
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
+        const bool isRated = level->m_stars.value() > 0;
+
+        // Place GD-PP cleanly on the LEFT margin, clear of Back button, left-side-menu,
+        // difficulty face, progress bars, and right-side RobTop action buttons.
+        auto* leftMenu = this->getChildByID("left-side-menu");
+        const bool hasLeftMenu = leftMenu && leftMenu->getChildrenCount() > 0;
+        const float panelScale = (hasLeftMenu || winSize.width < 520.f) ? 0.82f : 0.92f;
+        const float panelX = hasLeftMenu ? 84.f : 56.f;
+        const float panelY = std::clamp(winSize.height * 0.5f - 2.f, 118.f, winSize.height - 102.f);
 
         auto* menu = CCMenu::create();
         menu->setID("gdpp-menu"_spr);
-        menu->setPosition({winSize.width - 66.f, winSize.height - 96.f});
-        menu->setContentSize({110.f, 150.f});
+        menu->setPosition({panelX, panelY});
+        menu->setScale(panelScale);
+
+        // Translucent card backdrop inside the panel
+        auto* card = CCDrawNode::create();
+        card->m_bUseArea = false;
+        std::array<CCPoint, 4> rect = {
+            CCPoint{-46.f, -58.f},
+            CCPoint{-46.f, 66.f},
+            CCPoint{46.f, 66.f},
+            CCPoint{46.f, -58.f}
+        };
+        card->drawPolygon(rect.data(), rect.size(), {0.05f, 0.07f, 0.12f, 0.68f}, 0.6f, {0.38f, 0.46f, 0.65f, 0.55f});
+        menu->addChild(card, -1);
 
         // Clickable Star Rating + Max PP badge (opens LevelAnalysisPopup)
-        auto* badge = CCLabelBMFont::create("-- * | Unscanned", "goldFont.fnt");
+        auto* badge = CCLabelBMFont::create(
+            isRated ? "-- * | Unscanned" : "Unrated (No PP)",
+            "goldFont.fnt"
+        );
         badge->setID("gdpp-star-badge"_spr);
-        badge->setScale(0.42f);
+        badge->setScale(0.36f);
         auto* badgeBtn = CCMenuItemSpriteExtra::create(
             badge,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPOpenAnalysis)
         );
-        badgeBtn->setPosition({0.f, 60.f});
+        badgeBtn->setPosition({0.f, 54.f});
         menu->addChild(badgeBtn);
         m_fields->m_ratingBadge = badge;
 
         // Clickable compact Difficulty Curve preview (also opens LevelAnalysisPopup)
-        auto* miniGraph = gdpp::ui::DifficultyGraphNode::create({94.f, 28.f}, gdpp::ui::GraphStyle::Compact);
+        auto* miniGraph = gdpp::ui::DifficultyGraphNode::create({82.f, 24.f}, gdpp::ui::GraphStyle::Compact);
         miniGraph->setID("gdpp-mini-graph"_spr);
         auto* graphBtn = CCMenuItemSpriteExtra::create(
             miniGraph,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPOpenAnalysis)
         );
-        graphBtn->setPosition({0.f, 36.f});
+        graphBtn->setPosition({0.f, 32.f});
         menu->addChild(graphBtn);
         m_fields->m_miniGraph = miniGraph;
 
         // "Scan" button — runs async LevelData -> BeamSearchSolver -> WindowAnalyzer -> StrainEngine
-        auto* scanSpr = ButtonSprite::create("Scan", 68, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.45f);
+        auto* scanSpr = ButtonSprite::create("Scan", 68, true, "bigFont.fnt", "GJ_button_05.png", 21.f, 0.42f);
         auto* scanBtn = CCMenuItemSpriteExtra::create(
             scanSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPScan)
         );
         scanBtn->setID("gdpp-scan-btn"_spr);
-        scanBtn->setPosition({0.f, 6.f});
+        scanBtn->setPosition({0.f, 5.f});
         menu->addChild(scanBtn);
 
         // "Play PP" button (arms hardened Safe-Noclip PP Mode and launches the level)
-        auto* playSpr = ButtonSprite::create("Play PP", 68, true, "bigFont.fnt", "GJ_button_01.png", 22.f, 0.45f);
+        auto* playSpr = ButtonSprite::create(
+            isRated ? "Play PP" : "Practice",
+            68, true, "bigFont.fnt",
+            isRated ? "GJ_button_01.png" : "GJ_button_04.png",
+            21.f, 0.40f
+        );
         auto* playBtn = CCMenuItemSpriteExtra::create(
             playSpr,
             this,
@@ -115,23 +154,24 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         playBtn->setPosition({0.f, -20.f});
         menu->addChild(playBtn);
 
-        // "Ranks" button (opens Global Leaderboard & Profile popup in Phase 5)
-        auto* ranksSpr = ButtonSprite::create("Ranks", 68, true, "bigFont.fnt", "GJ_button_04.png", 22.f, 0.45f);
+        // "Ranks" button (opens Global Leaderboard & Profile popup)
+        auto* ranksSpr = ButtonSprite::create("Ranks", 68, true, "bigFont.fnt", "GJ_button_04.png", 21.f, 0.42f);
         auto* ranksBtn = CCMenuItemSpriteExtra::create(
             ranksSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPRanks)
         );
         ranksBtn->setID("gdpp-ranks-btn"_spr);
-        ranksBtn->setPosition({0.f, -46.f});
+        ranksBtn->setPosition({0.f, -45.f});
         menu->addChild(ranksBtn);
 
         this->addChild(menu, 20);
         m_fields->m_gdppMenu = menu;
 
-        // Immediately hydrate from in-memory session cache if already scanned; otherwise try Supabase.
+        // Immediately hydrate from in-memory session cache if already scanned with current schema.
         if (auto cached = gdpp::core::SessionManager::get().getCachedProfile(
-                level->m_levelID.value(), level->m_levelVersion)) {
+                level->m_levelID.value(), level->m_levelVersion);
+            cached.has_value() && cached->schemaVersion >= gdpp::core::PROFILE_SCHEMA_VERSION) {
             this->applyProfileToUI(*cached);
         } else {
             this->fetchRemoteProfileIfNeeded();
@@ -154,7 +194,8 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         if (levelId <= 0) {
             return;
         }
-        if (gdpp::core::SessionManager::get().getCachedProfile(levelId, levelVersion).has_value()) {
+        if (auto cached = gdpp::core::SessionManager::get().getCachedProfile(levelId, levelVersion);
+            cached.has_value() && cached->schemaVersion >= gdpp::core::PROFILE_SCHEMA_VERSION) {
             return;
         }
         if (!gdpp::net::SupabaseClient::isConfigured()) {
@@ -162,14 +203,20 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         }
 
         m_fields->m_fetchedRemote = true;
+        const int32_t starsCount = m_level->m_stars.value();
         WeakRef<GDPPLevelInfoLayer> selfRef = this;
         gdpp::net::SupabaseClient::fetchLevelProfile(
             levelId,
             levelVersion,
-            [selfRef](Result<std::optional<gdpp::core::LevelDifficultyProfile>> res) {
+            [selfRef, starsCount](Result<std::optional<gdpp::core::LevelDifficultyProfile>> res) {
                 if (!res) return;
                 auto opt = std::move(res).unwrap();
                 if (!opt.has_value()) return;
+                // Ignore stale schema v1 over-inflated profiles so levels rescan with v2 balance.
+                if (opt->schemaVersion < gdpp::core::PROFILE_SCHEMA_VERSION) return;
+                if (opt->starsCount <= 0 && starsCount > 0) {
+                    opt->starsCount = starsCount;
+                }
                 gdpp::core::SessionManager::get().cacheProfile(*opt);
                 if (auto self = selfRef.lock()) {
                     self->applyProfileToUI(*opt);
@@ -265,11 +312,13 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
 
         const int32_t levelId = m_level->m_levelID.value();
         const int32_t levelVersion = m_level->m_levelVersion;
+        const int32_t starsCount = m_level->m_stars.value();
         std::string levelName = m_level->m_levelName;
         WeakRef<GDPPLevelInfoLayer> selfRef = this;
 
         std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
-                     solverCfg, levelId, levelVersion, levelName = std::move(levelName)]() mutable {
+                     solverCfg, levelId, levelVersion, starsCount,
+                     levelName = std::move(levelName)]() mutable {
             gdpp::core::LevelData levelData;
             auto parseRes = levelData.parseDecompressed(decompressed);
 
@@ -319,10 +368,12 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             gdpp::core::StrainProfileMeta meta{
                 .levelId = levelId,
                 .levelVersion = levelVersion,
+                .starsCount = starsCount,
                 .levelLengthX = levelData.levelEndX,
                 .usedMacroFallback = pathRes.usedMacroFallback,
                 .inhumanFlag = pathRes.inhumanFlag,
-                .solverConfidence = confidence
+                .solverConfidence = confidence,
+                .sourceInputs = std::move(pathRes.inputs)
             };
             auto profile = strain.computeProfile(std::move(winRes.actions), meta);
 
@@ -366,7 +417,8 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         gdpp::core::SessionManager::get().armForLevel(
             levelId,
             levelVersion,
-            m_level->m_levelName
+            m_level->m_levelName,
+            m_level->m_stars.value()
         );
         this->onPlay(sender);
     }

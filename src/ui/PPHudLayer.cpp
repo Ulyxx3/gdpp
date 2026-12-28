@@ -157,22 +157,33 @@ namespace gdpp::ui {
 
         // Update PP text only when displayed string changes.
         if (m_ppLabel) {
-            std::string ppText = fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP);
+            std::string ppText = st.isRated
+                ? fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP)
+                : "UNRATED (0 PP)";
             if (ppText != m_lastPPText) {
                 m_lastPPText = std::move(ppText);
                 m_ppLabel->setString(m_lastPPText.c_str());
+                m_ppLabel->setColor(st.isRated ? ccColor3B{255, 255, 255} : ccColor3B{200, 206, 218});
             }
         }
 
         // Update misses + chokes text only when changed.
         if (m_metaLabel) {
-            std::string metaText = st.integrity.isRanked
-                ? fmt::format("Miss: {} | Chokes: {}/{}", st.totalNoclipMisses, st.cleanChokes, st.totalChokes)
-                : fmt::format("Miss: {} | UNRANKED", st.totalNoclipMisses);
+            std::string metaText;
+            ccColor3B metaColor{215, 224, 238};
+            if (!st.isRated) {
+                metaText = fmt::format("Sim: {:.1f} | Miss: {}", st.currentPP, st.totalNoclipMisses);
+                metaColor = {205, 212, 225};
+            } else if (st.integrity.isRanked) {
+                metaText = fmt::format("Miss: {} | Chokes: {}/{}", st.totalNoclipMisses, st.cleanChokes, st.totalChokes);
+            } else {
+                metaText = fmt::format("Miss: {} | UNRANKED", st.totalNoclipMisses);
+                metaColor = {255, 145, 145};
+            }
             if (metaText != m_lastMetaText) {
                 m_lastMetaText = std::move(metaText);
                 m_metaLabel->setString(m_lastMetaText.c_str());
-                m_metaLabel->setColor(st.integrity.isRanked ? ccColor3B{215, 224, 238} : ccColor3B{255, 145, 145});
+                m_metaLabel->setColor(metaColor);
             }
         }
 
