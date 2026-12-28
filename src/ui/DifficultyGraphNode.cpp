@@ -106,11 +106,14 @@ namespace gdpp::ui {
 
         const float w = m_graphSize.width;
         const float h = m_graphSize.height;
-        const float padX = (m_style == GraphStyle::Full) ? 8.f : 2.f;
-        const float padBottom = (m_style == GraphStyle::Full) ? 14.f : 2.f;
-        const float padTop = (m_style == GraphStyle::Full) ? 10.f : 3.f;
+        const bool isFull = (m_style == GraphStyle::Full);
+        const float padX = isFull ? 8.f : 3.f;
+        const float padBottom = isFull ? 14.f : 3.f;
+        const float padTop = isFull ? 12.f : 4.f;
         const float plotW = std::max(1.f, w - padX * 2.f);
         const float plotH = std::max(1.f, h - padBottom - padTop);
+        const float yMin = padBottom;
+        const float yMax = padBottom + plotH;
 
         // Dark translucent backdrop & border
         std::array<CCPoint, 4> bgVerts = {
@@ -122,8 +125,8 @@ namespace gdpp::ui {
         m_drawNode->drawPolygon(
             bgVerts.data(),
             bgVerts.size(),
-            {0.06f, 0.07f, 0.11f, m_style == GraphStyle::Full ? 0.86f : 0.72f},
-            m_style == GraphStyle::Full ? 0.8f : 0.5f,
+            {0.06f, 0.07f, 0.11f, isFull ? 0.86f : 0.74f},
+            isFull ? 0.8f : 0.5f,
             {0.35f, 0.40f, 0.55f, 0.65f}
         );
 
@@ -134,7 +137,6 @@ namespace gdpp::ui {
         }
 
         auto const& curve = m_profile->curve;
-        const size_t n = curve.size();
         float maxStrain = 0.f;
         for (auto const& b : curve) {
             maxStrain = std::max(maxStrain, b.strain);
@@ -142,7 +144,7 @@ namespace gdpp::ui {
         const float normDenom = (maxStrain > 1e-4f) ? maxStrain : 1.f;
 
         // Horizontal reference grid lines in Full mode
-        if (m_style == GraphStyle::Full) {
+        if (isFull) {
             for (int g = 1; g <= 3; ++g) {
                 float gy = padBottom + plotH * (static_cast<float>(g) / 4.f);
                 m_drawNode->drawSegment(
@@ -152,81 +154,99 @@ namespace gdpp::ui {
             }
         }
 
-        // Spam-section translucent bands (behind the curve fill)
-        if (m_style == GraphStyle::Full) {
-            for (size_t i = 0; i < n; ++i) {
-                if (!curve[i].isSpamSection) continue;
-                float x0 = padX + (static_cast<float>(i) / static_cast<float>(n)) * plotW;
-                float x1 = padX + (static_cast<float>(i + 1) / static_cast<float>(n)) * plotW;
-                std::array<CCPoint, 4> band = {
-                    CCPoint{x0, padBottom},
-                    CCPoint{x0, padBottom + plotH},
-                    CCPoint{x1, padBottom + plotH},
-                    CCPoint{x1, padBottom}
-                };
-                m_drawNode->drawPolygon(band.data(), band.size(), {0.72f, 0.32f, 0.96f, 0.16f}, 0.f, {0.f, 0.f, 0.f, 0.f});
+        // Build display samples:
+        // - Compact mode downsamples to 28 smoothed bins so the mini curve stays crisp and low-noise.
+        // - Full mode plots all buckets directly.
+        std::vector<float> samples;
+        if (!isFull && curve.size() > 28u) {
+            constexpr size_t BINS = 28u;
+            samples.assign(BINS, 0.f);
+            for (size_t bin = 0; bin < BINS; ++bin) {
+                size_t lo = (bin * curve.size()) / BINS;
+                size_t hi = std::max(lo + 1u, ((bin + 1u) * curve.size()) / BINS);
+                hi = std::min(hi, curve.size());
+                float sum = 0.f;
+                float peak = 0.f;
+                for (size_t k = lo; k < hi; ++k) {
+                    sum += curve[k].strain;
+                    peak = std::max(peak, curve[k].strain);
+                }
+                float avg = sum / static_cast<float>(std::max<size_t>(1u, hi - lo));
+                samples[bin] = 0.65f * avg + 0.35f * peak;
+            }
+            // Gentle [0.25, 0.5, 0.25] smoothing pass for clean silhouette
+            std::vector<float> smoothed = samples;
+            for (size_t i = 1; i + 1 < BINS; ++i) {
+                smoothed[i] = 0.25f * samples[i - 1] + 0.50f * samples[i] + 0.25f * samples[i + 1];
+            }
+            samples = std::move(smoothed);
+        } else {
+            samples.reserve(curve.size());
+            for (auto const& b : curve) {
+                samples.push_back(b.strain);
             }
         }
 
-        // Filled curve segments with intensity color ramp + bright stroke
-        auto pointX = [&](size_t i) -> float {
+        const size_t n = samples.size();
+        const float maxBarTop = yMax - (isFull ? 3.5f : 1.5f);
+        const float strokePad = isFull ? 1.5f : 1.0f;
+
+        auto sampleX = [&](size_t i) -> float {
             if (n <= 1) return padX + plotW * 0.5f;
             return padX + (static_cast<float>(i) / static_cast<float>(n - 1)) * plotW;
         };
-        auto pointY = [&](size_t i) -> float {
-            float norm = std::clamp(curve[i].strain / normDenom, 0.f, 1.f);
-            return padBottom + norm * plotH;
+        auto sampleY = [&](float val) -> float {
+            float norm = std::clamp(val / normDenom, 0.f, 1.f);
+            return std::clamp(yMin + norm * (maxBarTop - yMin), yMin, maxBarTop);
         };
 
-        for (size_t i = 0; i + 1 < n; ++i) {
-            float x0 = pointX(i);
-            float y0 = pointY(i);
-            float x1 = pointX(i + 1);
-            float y1 = pointY(i + 1);
-            float midNorm = 0.5f * (curve[i].strain + curve[i + 1].strain) / normDenom;
+        // Strictly axis-aligned vertical bars (zero acute-angle polygon miter extrusion outside box!)
+        const float barW = plotW / static_cast<float>(std::max<size_t>(1u, n));
+        for (size_t i = 0; i < n; ++i) {
+            float x0 = padX + static_cast<float>(i) * barW;
+            float x1 = std::min(padX + plotW, x0 + barW);
+            float yt = sampleY(samples[i]);
+            if (yt <= yMin + 0.3f) continue;
 
-            std::array<CCPoint, 4> quad = {
-                CCPoint{x0, padBottom},
-                CCPoint{x0, y0},
-                CCPoint{x1, y1},
-                CCPoint{x1, padBottom}
-            };
-            m_drawNode->drawPolygon(
-                quad.data(),
-                quad.size(),
-                strainIntensityColor(midNorm, m_style == GraphStyle::Full ? 0.55f : 0.45f),
-                0.f,
-                {0.f, 0.f, 0.f, 0.f}
+            float norm = std::clamp(samples[i] / normDenom, 0.f, 1.f);
+            m_drawNode->drawSolidRect(
+                {x0, yMin},
+                {x1, yt},
+                strainIntensityColor(norm, isFull ? 0.52f : 0.48f)
             );
+        }
+
+        // Clamped top stroke polyline (stays strictly inside [yMin, maxBarTop])
+        for (size_t i = 0; i + 1 < n; ++i) {
+            float x0 = sampleX(i);
+            float y0 = std::clamp(sampleY(samples[i]), yMin + strokePad * 0.5f, maxBarTop);
+            float x1 = sampleX(i + 1);
+            float y1 = std::clamp(sampleY(samples[i + 1]), yMin + strokePad * 0.5f, maxBarTop);
+            float midNorm = std::clamp(0.5f * (samples[i] + samples[i + 1]) / normDenom, 0.f, 1.f);
 
             m_drawNode->drawSegment(
                 {x0, y0}, {x1, y1},
-                m_style == GraphStyle::Full ? 1.15f : 0.75f,
-                strainIntensityColor(midNorm, 0.95f)
+                isFull ? 1.0f : 0.72f,
+                strainIntensityColor(midNorm, 0.96f)
             );
         }
 
-        // Choke-point vertical markers and glowing peak dots
-        for (auto const& cp : m_profile->chokePoints) {
-            float frac = std::clamp(cp.progressPct / 100.f, 0.f, 1.f);
-            float cx = padX + frac * plotW;
-            float norm = std::clamp(cp.peakStrain / normDenom, 0.f, 1.f);
-            float cy = padBottom + norm * plotH;
+        // Choke-point dots strictly clamped inside inner plot bounds (Full mode only for clean mini graph)
+        if (isFull) {
+            for (auto const& cp : m_profile->chokePoints) {
+                float frac = std::clamp(cp.progressPct / 100.f, 0.f, 1.f);
+                float cx = std::clamp(padX + frac * plotW, padX + 2.5f, padX + plotW - 2.5f);
+                float cy = std::clamp(sampleY(cp.peakStrain), yMin + 2.5f, maxBarTop - 0.5f);
 
-            if (m_style == GraphStyle::Full) {
                 m_drawNode->drawSegment(
-                    {cx, padBottom}, {cx, cy}, 0.5f,
-                    {1.f, 0.25f, 0.35f, 0.42f}
+                    {cx, yMin}, {cx, cy}, 0.45f,
+                    {1.f, 0.28f, 0.36f, 0.35f}
                 );
-                m_drawNode->drawDot({cx, cy}, 2.6f, {1.f, 0.20f, 0.30f, 0.95f});
-                m_drawNode->drawDot({cx, cy}, 1.2f, {1.f, 0.92f, 0.92f, 1.f});
-            } else {
-                m_drawNode->drawDot({cx, cy}, 1.4f, {1.f, 0.25f, 0.35f, 0.9f});
+                m_drawNode->drawDot({cx, cy}, 2.3f, {1.f, 0.22f, 0.32f, 0.95f});
+                m_drawNode->drawDot({cx, cy}, 1.0f, {1.f, 0.92f, 0.92f, 1.f});
             }
-        }
 
-        // Axis labels in Full mode
-        if (m_style == GraphStyle::Full) {
+            // Axis labels
             auto addAxisLabel = [&](const char* text, CCPoint pos, CCPoint anchor, ccColor3B color = {195, 200, 215}) {
                 auto* lbl = CCLabelBMFont::create(text, "chatFont.fnt");
                 lbl->setScale(0.42f);
@@ -242,10 +262,7 @@ namespace gdpp::ui {
 
             std::string peakStr = fmt::format("Peak {:.1f}", m_profile->peakStrain);
             addAxisLabel(peakStr.c_str(), {padX, h - 2.f}, {0.f, 1.f}, starRatingColor(m_profile->starRating));
-
-            if (m_profile->spamBucketCount > 0) {
-                addAxisLabel("Spam", {padX + plotW, h - 2.f}, {1.f, 1.f}, {205, 130, 255});
-            }
+            addAxisLabel("Gap-Only", {padX + plotW, h - 2.f}, {1.f, 1.f}, {175, 200, 230});
         }
     }
 

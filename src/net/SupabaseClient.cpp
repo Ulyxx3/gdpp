@@ -501,4 +501,78 @@ namespace gdpp::net {
         );
     }
 
+    void SupabaseClient::checkModeratorStatus(
+        int32_t accountId,
+        std::function<void(geode::Result<bool>)> callback
+    ) {
+        if (!callback) return;
+        if (!isConfigured() || accountId <= 0) {
+            callback(geode::Ok(false));
+            return;
+        }
+        std::string url = fmt::format(
+            "{}/rest/v1/moderators?account_id=eq.{}&select=account_id&limit=1",
+            getBaseUrl(), accountId
+        );
+        auto req = makeRequest(getAnonKey());
+        geode::async::spawn(
+            req.get(url),
+            [cb = std::move(callback)](web::WebResponse res) mutable {
+                if (!res.ok()) {
+                    cb(geode::Ok(false));
+                    return;
+                }
+                auto jsonRes = res.json();
+                if (!jsonRes) {
+                    cb(geode::Ok(false));
+                    return;
+                }
+                auto arr = jsonRes.unwrap().asArray();
+                cb(geode::Ok(arr.isOk() && !arr.unwrap().empty()));
+            }
+        );
+    }
+
+    void SupabaseClient::deleteScore(
+        std::string const& argonToken,
+        int32_t targetAccountId,
+        int32_t levelId,
+        bool deleteAll,
+        std::function<void(geode::Result<void>)> callback
+    ) {
+        if (!callback) return;
+        if (!isConfigured()) {
+            callback(geode::Err("Supabase not configured."));
+            return;
+        }
+        std::string url = fmt::format("{}/functions/v1/delete-pp-score", getBaseUrl());
+        auto req = makeRequest(getAnonKey());
+        req.bodyJSON(matjson::makeObject({
+            {"argon_token", argonToken},
+            {"target_account_id", targetAccountId},
+            {"level_id", levelId},
+            {"delete_all", deleteAll}
+        }));
+        geode::async::spawn(
+            req.post(url),
+            [cb = std::move(callback)](web::WebResponse res) mutable {
+                if (!res.ok()) {
+                    cb(geode::Err(extractErrorMessage(res)));
+                    return;
+                }
+                auto jsonRes = res.json();
+                if (!jsonRes) {
+                    cb(geode::Err("Invalid response from delete-pp-score"));
+                    return;
+                }
+                auto json = jsonRes.unwrap();
+                if (!json["ok"].asBool().unwrapOr(false)) {
+                    cb(geode::Err(json["error"].asString().unwrapOr("Deletion rejected by server")));
+                    return;
+                }
+                cb(geode::Ok());
+            }
+        );
+    }
+
 } // namespace gdpp::net

@@ -167,6 +167,44 @@ GDPP_TEST(UnratedLevelAwardsZeroRankedPP) {
     EXPECT_NEAR(done.rankedPP(), 0.f, 1e-5);
 }
 
+GDPP_TEST(AutoplayEnforcesSafeModeAndZeroRankedPP) {
+    SessionManager mgr;
+    std::vector<TickInput> replay = {
+        TickInput{.tick = 10, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 20, .isPress = false, .isPlayer2 = false},
+        TickInput{.tick = 50, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 60, .isPress = false, .isPlayer2 = false}
+    };
+
+    mgr.armForAutoplay(58225929, 1, "Leyak", replay);
+    EXPECT_TRUE(mgr.isArmedForLevel(58225929));
+
+    mgr.beginSession(58225929, 1);
+    EXPECT_TRUE(mgr.isActive());
+    EXPECT_TRUE(mgr.isAutoplay());
+    EXPECT_TRUE(mgr.isSafeModeEnforced());
+    EXPECT_FALSE(mgr.state().isRated);
+    EXPECT_FALSE(mgr.state().integrity.isRanked);
+    EXPECT_NEAR(mgr.state().maxPossiblePP, 0.f, 1e-5);
+
+    // 480 half-ticks/s -> tick 10 is half-tick 20
+    auto d1 = mgr.pollAutoplayInputs(18);
+    EXPECT_EQ(d1.size(), 0u);
+    auto d2 = mgr.pollAutoplayInputs(20);
+    EXPECT_EQ(d2.size(), 1u);
+    EXPECT_TRUE(d2[0].isPress);
+    EXPECT_TRUE(mgr.state().autoplayHolding);
+
+    auto d3 = mgr.pollAutoplayInputs(40);
+    EXPECT_EQ(d3.size(), 1u);
+    EXPECT_FALSE(d3[0].isPress);
+    EXPECT_FALSE(mgr.state().autoplayHolding);
+
+    auto done = mgr.completeRun();
+    EXPECT_NEAR(done.rankedPP(), 0.f, 1e-5);
+    EXPECT_TRUE(mgr.isSafeModeEnforced());
+}
+
 GDPP_TEST(RankingMathEdgeCasesNoNaN) {
     EXPECT_NEAR(computeWeightedTotalPP({}), 0.f, 1e-5);
 

@@ -4,9 +4,11 @@
 #include "Types.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace gdpp::core {
 
@@ -20,6 +22,14 @@ namespace gdpp::core {
 
         /// @brief Arms PP Mode for the next PlayLayer::init matching `levelId`.
         void armForLevel(int32_t levelId, int32_t levelVersion, std::string levelName = {}, int32_t starsCount = 0);
+
+        /// @brief Arms Autoplay (Watch Bot) mode with Safe Mode enforced and 0 PP.
+        void armForAutoplay(
+            int32_t levelId,
+            int32_t levelVersion,
+            std::string levelName,
+            std::vector<TickInput> replayInputs
+        );
 
         /// @brief Clears any armed request without affecting an active session.
         void disarm();
@@ -70,7 +80,11 @@ namespace gdpp::core {
         /// @brief Tears down the active PP session and disarms any pending launch.
         void endSession();
 
+        /// @brief Returns all pending autoplay inputs up to `rawHalfTickProgress` (480 half-ticks/s).
+        [[nodiscard]] std::vector<TickInput> pollAutoplayInputs(uint32_t rawHalfTickProgress);
+
         [[nodiscard]] bool isActive() const noexcept { return m_state.active; }
+        [[nodiscard]] bool isAutoplay() const noexcept { return m_state.active && m_state.mode == SessionMode::Autoplay; }
         [[nodiscard]] bool isSafeModeEnforced() const noexcept { return m_state.active; }
         [[nodiscard]] const LivePPRunState& state() const noexcept { return m_state; }
         [[nodiscard]] const std::string& levelName() const noexcept { return m_levelName; }
@@ -85,17 +99,22 @@ namespace gdpp::core {
         void populateSectionsFromProfile();
 
         bool m_armed = false;
+        SessionMode m_armedMode = SessionMode::None;
         int32_t m_armedLevelId = 0;
         int32_t m_armedLevelVersion = 0;
         int32_t m_armedStarsCount = 0;
         bool m_hasArmedStars = false;
         std::string m_levelName;
+        std::vector<TickInput> m_armedAutoplayInputs;
+        std::vector<TickInput> m_autoplayInputs;
+        size_t m_autoplayCursor = 0;
 
         bool m_wouldDieTick = false;
         bool m_deadLastTick = false;
 
         std::optional<NoclipCollisionEvent> m_lastCollision;
         std::optional<LevelDifficultyProfile> m_profile;
+        mutable std::mutex m_cacheMutex;
         std::unordered_map<uint64_t, LevelDifficultyProfile> m_profileCache;
         PPEngine m_ppEngine;
         LivePPRunState m_state;

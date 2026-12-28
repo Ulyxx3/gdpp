@@ -32,6 +32,7 @@ namespace gdpp::ui {
         void onRefreshPressed(cocos2d::CCObject* sender);
         void onOpenPlayer(cocos2d::CCObject* sender);
         void onOpenSelf(cocos2d::CCObject* sender);
+        void onDeleteRow(cocos2d::CCObject* sender);
 
         void populateGlobal(gdpp::net::GlobalLeaderboardResult const& data);
         void populateLevel(std::vector<gdpp::core::PlayerPPScore> const& rows);
@@ -43,6 +44,9 @@ namespace gdpp::ui {
         int32_t m_levelId = 0;
         std::string m_levelName;
         int32_t m_selfAccountId = 0;
+        bool m_isModerator = false;
+        std::optional<gdpp::net::GlobalLeaderboardResult> m_lastGlobal;
+        std::vector<gdpp::core::PlayerPPScore> m_lastLevel;
 
         CCMenuItemSpriteExtra* m_globalTabBtn = nullptr;
         CCMenuItemSpriteExtra* m_levelTabBtn = nullptr;

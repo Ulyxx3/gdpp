@@ -154,24 +154,35 @@ namespace gdpp::ui {
         }
 
         auto const& st = session.state();
+        const bool isAutoplay = (st.mode == gdpp::core::SessionMode::Autoplay);
 
-        // Update PP text only when displayed string changes.
+        // Update PP / mode text only when displayed string changes.
         if (m_ppLabel) {
-            std::string ppText = st.isRated
-                ? fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP)
-                : "UNRATED (0 PP)";
+            std::string ppText = isAutoplay
+                ? "AUTOPLAY (UNRANKED)"
+                : (st.isRated
+                    ? fmt::format("{:.1f} / {:.1f} PP", st.currentPP, st.maxPossiblePP)
+                    : "UNRATED (0 PP)");
             if (ppText != m_lastPPText) {
                 m_lastPPText = std::move(ppText);
                 m_ppLabel->setString(m_lastPPText.c_str());
-                m_ppLabel->setColor(st.isRated ? ccColor3B{255, 255, 255} : ccColor3B{200, 206, 218});
+                if (isAutoplay) m_ppLabel->setColor({145, 225, 255});
+                else m_ppLabel->setColor(st.isRated ? ccColor3B{255, 255, 255} : ccColor3B{200, 206, 218});
             }
         }
 
-        // Update misses + chokes text only when changed.
+        // Update misses + chokes / bot click indicator only when changed.
         if (m_metaLabel) {
             std::string metaText;
             ccColor3B metaColor{215, 224, 238};
-            if (!st.isRated) {
+            if (isAutoplay) {
+                metaText = fmt::format(
+                    "BOT: {} | {:.1f}%",
+                    st.autoplayHolding ? "HOLD" : "IDLE",
+                    st.progressPct
+                );
+                metaColor = st.autoplayHolding ? ccColor3B{115, 255, 160} : ccColor3B{195, 215, 240};
+            } else if (!st.isRated) {
                 metaText = fmt::format("Sim: {:.1f} | Miss: {}", st.currentPP, st.totalNoclipMisses);
                 metaColor = {205, 212, 225};
             } else if (st.integrity.isRanked) {
@@ -187,8 +198,14 @@ namespace gdpp::ui {
             }
         }
 
-        // Update choke status pill only on status transition.
-        if (m_statusPill && st.chokeHudStatus != m_lastStatus) {
+        // Update status pill
+        if (isAutoplay && m_statusPill) {
+            if (m_lastStatus != static_cast<gdpp::core::ChokeHudStatus>(200)) {
+                m_lastStatus = static_cast<gdpp::core::ChokeHudStatus>(200);
+                m_statusPill->setString("BOT");
+                m_statusPill->setColor({145, 225, 255});
+            }
+        } else if (m_statusPill && st.chokeHudStatus != m_lastStatus) {
             m_lastStatus = st.chokeHudStatus;
             switch (st.chokeHudStatus) {
                 case gdpp::core::ChokeHudStatus::Approaching:

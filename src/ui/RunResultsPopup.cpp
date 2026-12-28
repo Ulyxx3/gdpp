@@ -53,15 +53,18 @@ namespace gdpp::ui {
         auto size = m_mainLayer->getContentSize();
         float stars = profile.has_value() ? profile->starRating : 0.f;
 
-        // Hero PP score + percentage of max PP (or Unrated notice)
-        const bool isRated = m_state.isRated;
+        // Hero PP score + percentage of max PP (or Autoplay / Unrated notice)
+        const bool isAutoplay = (m_state.mode == gdpp::core::SessionMode::Autoplay);
+        const bool isRated = !isAutoplay && m_state.isRated;
         float pctOfMax = (m_state.maxPossiblePP > 0.f)
             ? (m_state.currentPP / m_state.maxPossiblePP) * 100.f
             : 0.f;
 
-        std::string heroText = isRated
-            ? fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax)
-            : "0.0 PP — Unrated (No Ranked PP)";
+        std::string heroText = isAutoplay
+            ? "AUTOPLAY COMPLETE (0 PP)"
+            : (isRated
+                ? fmt::format("{:.1f} / {:.1f} PP ({:.1f}%)", m_state.currentPP, m_state.maxPossiblePP, pctOfMax)
+                : "0.0 PP — Unrated (No Ranked PP)");
         auto* heroPP = CCLabelBMFont::create(heroText.c_str(), "goldFont.fnt");
         heroPP->setScale(isRated ? 0.60f : 0.44f);
         heroPP->setPosition({size.width * 0.5f, size.height - 46.f});
@@ -69,7 +72,9 @@ namespace gdpp::ui {
 
         // Star Rating + Integrity badge
         std::string starText;
-        if (isRated) {
+        if (isAutoplay) {
+            starText = fmt::format("{:.2f} * — Bot Playback Verification", stars);
+        } else if (isRated) {
             starText = stars > 0.f ? fmt::format("{:.2f} * Difficulty", stars) : "Difficulty Unscanned";
         } else {
             starText = fmt::format("{:.2f} * (Practice Sim: {:.1f} PP)", stars, m_state.currentPP);
@@ -107,7 +112,10 @@ namespace gdpp::ui {
         // Run integrity line
         std::string integrityText;
         ccColor3B integrityColor = {100, 245, 145};
-        if (!m_state.isRated) {
+        if (isAutoplay) {
+            integrityColor = {145, 225, 255};
+            integrityText = "Integrity: UNRANKED (Autoplay Mode)";
+        } else if (!m_state.isRated) {
             integrityColor = {255, 195, 115};
             integrityText = "Integrity: UNRANKED (UnratedLevel — Rated levels only)";
         } else if (m_state.integrity.isRanked) {
@@ -147,7 +155,7 @@ namespace gdpp::ui {
         retryBtn->setPosition({-110.f, 0.f});
         btnMenu->addChild(retryBtn);
 
-        const bool canSubmit = m_state.isRated && m_state.integrity.isRanked;
+        const bool canSubmit = !isAutoplay && m_state.isRated && m_state.integrity.isRanked;
         const char* submitTex = canSubmit ? "GJ_button_05.png" : "GJ_button_06.png";
         auto* submitSpr = ButtonSprite::create("Submit Score", 104, true, "bigFont.fnt", submitTex, 26.f, 0.40f);
         auto* submitBtn = CCMenuItemSpriteExtra::create(submitSpr, this, menu_selector(RunResultsPopup::onSubmitPressed));
@@ -182,6 +190,14 @@ namespace gdpp::ui {
 
     void RunResultsPopup::onSubmitPressed(CCObject* /*sender*/) {
         if (m_submitting) {
+            return;
+        }
+        if (m_state.mode == gdpp::core::SessionMode::Autoplay) {
+            FLAlertLayer::create(
+                "Autoplay Mode",
+                "Autoplay runs are strictly for visual verification and cannot submit PP scores.",
+                "OK"
+            )->show();
             return;
         }
         if (!m_state.isRated) {

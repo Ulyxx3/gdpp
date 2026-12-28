@@ -1,8 +1,14 @@
 #include "PlayerProfilePopup.hpp"
+#include "net/ArgonAuth.hpp"
 #include "ui/DifficultyGraphNode.hpp"
+
+#include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/binding/FLAlertLayer.hpp>
+#include <Geode/binding/GJAccountManager.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 
 using namespace geode::prelude;
 
@@ -25,6 +31,14 @@ namespace gdpp::ui {
 
         m_accountId = accountId;
         m_fallbackName = std::move(fallbackName);
+        if (auto* am = GJAccountManager::sharedState()) {
+            m_selfAccountId = am->m_accountID;
+            std::string lower = am->m_username;
+            for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (lower == "ulyxx3") {
+                m_isModerator = true;
+            }
+        }
 
         std::string title = m_fallbackName.empty()
             ? fmt::format("GD-PP Profile {}", m_accountId)
@@ -99,6 +113,22 @@ namespace gdpp::ui {
         m_mainLayer->addChild(m_statusLabel, 3);
 
         this->loadProfile();
+        if (m_selfAccountId > 0 && gdpp::net::SupabaseClient::isConfigured()) {
+            WeakRef<PlayerProfilePopup> selfRef = this;
+            gdpp::net::SupabaseClient::checkModeratorStatus(
+                m_selfAccountId,
+                [selfRef](Result<bool> res) {
+                    auto self = selfRef.lock();
+                    if (!self || !self->getParent() || !res) return;
+                    if (res.unwrap() && !self->m_isModerator) {
+                        self->m_isModerator = true;
+                        if (self->m_lastData.has_value()) {
+                            self->populate(*self->m_lastData);
+                        }
+                    }
+                }
+            );
+        }
         return true;
     }
 
@@ -138,6 +168,7 @@ namespace gdpp::ui {
     }
 
     void PlayerProfilePopup::populate(gdpp::net::PlayerProfileResult const& data) {
+        m_lastData = data;
         auto const& p = data.profile;
         this->setTitle(fmt::format("{} — GD-PP Profile", p.username.empty() ? fmt::format("#{}", m_accountId) : p.username));
 
@@ -169,6 +200,15 @@ namespace gdpp::ui {
         content->ignoreAnchorPointForPosition(false);
         content->setAnchorPoint({0.f, 0.f});
         content->setContentSize({scrollW, totalH});
+
+        auto* menu = CCMenu::create();
+        menu->ignoreAnchorPointForPosition(false);
+        menu->setAnchorPoint({0.f, 0.f});
+        menu->setPosition({0.f, 0.f});
+        menu->setContentSize({scrollW, totalH});
+        content->addChild(menu, 2);
+
+        const float modPad = m_isModerator ? 22.f : 0.f;
 
         for (size_t i = 0; i < data.topPlays.size(); ++i) {
             auto const& s = data.topPlays[i];
@@ -215,7 +255,7 @@ namespace gdpp::ui {
             );
             ppLbl->setScale(0.32f);
             ppLbl->setAnchorPoint({1.f, 0.5f});
-            ppLbl->setPosition({scrollW - 102.f, y});
+            ppLbl->setPosition({scrollW - 102.f - modPad, y});
             content->addChild(ppLbl);
 
             auto* wLbl = CCLabelBMFont::create(
@@ -223,7 +263,7 @@ namespace gdpp::ui {
             );
             wLbl->setScale(0.44f);
             wLbl->setAnchorPoint({1.f, 0.5f});
-            wLbl->setPosition({scrollW - 56.f, y});
+            wLbl->setPosition({scrollW - 56.f - modPad, y});
             wLbl->setColor({150, 225, 255});
             content->addChild(wLbl);
 
@@ -233,12 +273,64 @@ namespace gdpp::ui {
             );
             cmLbl->setScale(0.40f);
             cmLbl->setAnchorPoint({1.f, 0.5f});
-            cmLbl->setPosition({scrollW - 6.f, y});
+            cmLbl->setPosition({scrollW - 6.f - modPad, y});
             cmLbl->setColor({205, 210, 222});
             content->addChild(cmLbl);
+
+            if (m_isModerator) {
+                auto* delSpr = ButtonSprite::create("X", 18, true, "bigFont.fnt", "GJ_button_06.png", 16.f, 0.30f);
+                delSpr->setScale(0.70f);
+                auto* delBtn = CCMenuItemSpriteExtra::create(
+                    delSpr, this, menu_selector(PlayerProfilePopup::onDeletePlay)
+                );
+                delBtn->setTag(s.levelId);
+                delBtn->setPosition({scrollW - 13.f, y});
+                menu->addChild(delBtn);
+            }
         }
 
         m_scroll->moveToTop();
+    }
+
+    void PlayerProfilePopup::onDeletePlay(CCObject* sender) {
+        if (!m_isModerator) return;
+        auto* node = typeinfo_cast<CCNode*>(sender);
+        if (!node) return;
+        const int32_t levelId = static_cast<int32_t>(node->getTag());
+        if (levelId <= 0) return;
+
+        const int32_t targetId = m_accountId;
+        WeakRef<PlayerProfilePopup> selfRef = this;
+        geode::createQuickPopup(
+            "Moderator Delete",
+            fmt::format("Remove score for level {} from account {}?", levelId, targetId),
+            "Cancel",
+            "Delete",
+            [selfRef, targetId, levelId](auto, bool confirmed) {
+                if (!confirmed) return;
+                gdpp::net::ArgonAuth::requestToken([selfRef, targetId, levelId](Result<std::string> tokRes) {
+                    if (!tokRes) {
+                        FLAlertLayer::create("Argon Auth Required", tokRes.unwrapErr(), "OK")->show();
+                        return;
+                    }
+                    gdpp::net::SupabaseClient::deleteScore(
+                        tokRes.unwrap(),
+                        targetId,
+                        levelId,
+                        false,
+                        [selfRef](Result<void> delRes) {
+                            if (!delRes) {
+                                FLAlertLayer::create("Delete Failed", delRes.unwrapErr(), "OK")->show();
+                                return;
+                            }
+                            if (auto self = selfRef.lock(); self && self->getParent()) {
+                                self->loadProfile();
+                            }
+                        }
+                    );
+                });
+            }
+        );
     }
 
 } // namespace gdpp::ui

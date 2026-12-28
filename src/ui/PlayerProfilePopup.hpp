@@ -21,10 +21,14 @@ namespace gdpp::ui {
 
         void loadProfile();
         void populate(gdpp::net::PlayerProfileResult const& data);
+        void onDeletePlay(cocos2d::CCObject* sender);
 
     private:
         int32_t m_accountId = 0;
+        int32_t m_selfAccountId = 0;
+        bool m_isModerator = false;
         std::string m_fallbackName;
+        std::optional<gdpp::net::PlayerProfileResult> m_lastData;
         cocos2d::CCLabelBMFont* m_summaryLabel = nullptr;
         cocos2d::CCLabelBMFont* m_statusLabel = nullptr;
         geode::ScrollLayer* m_scroll = nullptr;

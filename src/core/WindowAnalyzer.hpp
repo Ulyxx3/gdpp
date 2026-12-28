@@ -43,6 +43,14 @@ namespace gdpp::core {
             float startX = 0.f
         ) const;
 
+        /// @brief Maps edited inputs onto their approximate X positions along speed portals and
+        /// evaluates corridor gap tightness when a trigger-gated level prevents full simulation.
+        [[nodiscard]] WindowAnalysisResult analyzeEditedInputsFallback(
+            LevelData const& level,
+            std::vector<TickInput> const& inputs,
+            float startX = 0.f
+        ) const;
+
         /// @brief Keeps exact perturbed windows for `xPos <= splitX` and fills `(splitX, end]` from fallback.
         [[nodiscard]] static WindowAnalysisResult mergeHybridAnalysis(
             WindowAnalysisResult exact,

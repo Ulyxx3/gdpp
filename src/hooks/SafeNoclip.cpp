@@ -140,11 +140,17 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             return PlayLayer::destroyPlayer(player, object);
         }
 
-        // Enforce strict Safe Mode on every intercepted collision.
+        // Enforce strict Safe Mode on every collision in both PP Mode and Autoplay.
         this->m_isTestMode = true;
         if (auto* gsm = GameStatsManager::sharedState()) {
             gsm->setStat("1", m_fields->m_frozenJumps);
             gsm->setStat("2", m_fields->m_frozenAttempts);
+        }
+
+        // During Autoplay ("Watch Bot"), let GD handle the real death so the player can
+        // visually verify whether the scanned/edited replay genuinely clears the level.
+        if (session.isAutoplay()) {
+            return PlayLayer::destroyPlayer(player, object);
         }
 
         if (player == m_player1 || player == m_player2) {
@@ -279,6 +285,58 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
 };
 
 class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
+    void simulateAutoplayClick(PlayerButton button, bool down, bool player2) {
+        if (!m_player1 || !m_player2 || !m_levelSettings) {
+            return;
+        }
+        auto performButton = down ? &PlayerObject::pushButton : &PlayerObject::releaseButton;
+        bool swapControls = GameManager::sharedState()
+            ? GameManager::sharedState()->getGameVariable("0010")
+            : false;
+        if (swapControls) {
+            player2 = !player2;
+        }
+
+        if (m_levelSettings->m_twoPlayerMode) {
+            PlayerObject* target = player2 ? m_player2 : m_player1;
+            (target->*performButton)(button);
+        } else {
+            (m_player1->*performButton)(button);
+            if (m_gameState.m_isDualMode) {
+                (m_player2->*performButton)(button);
+            }
+        }
+
+        if (m_effectManager) {
+            m_effectManager->playerButton(down, !player2);
+        }
+
+        if (down) {
+            m_clicks++;
+            if (button == PlayerButton::Jump) {
+                m_jumping = true;
+            }
+        }
+    }
+
+    void processAutoplay() {
+        auto& session = gdpp::core::SessionManager::get();
+        if (!session.isAutoplay()) {
+            return;
+        }
+        auto* pl = typeinfo_cast<PlayLayer*>(this);
+        if (!pl || pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) {
+            return;
+        }
+        auto due = session.pollAutoplayInputs(m_gameState.m_currentProgress);
+        for (auto const& inp : due) {
+            #ifdef GEODE_IS_MOBILE
+            m_allowedButtons.clear();
+            #endif
+            this->simulateAutoplayClick(PlayerButton::Jump, inp.isPress, inp.isPlayer2);
+        }
+    }
+
     void tickGDPP() {
         auto& session = gdpp::core::SessionManager::get();
         if (!session.isActive()) {
@@ -290,7 +348,8 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
             return;
         }
 
-        if (Mod::get()->getSettingValue<bool>("enforce-anticheat") &&
+        if (!session.isAutoplay() &&
+            Mod::get()->getSettingValue<bool>("enforce-anticheat") &&
             pl->m_isPracticeMode && session.state().integrity.isRanked) {
             session.markUnranked("Practice mode active");
         }
@@ -303,14 +362,25 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
         session.onPhysicsTick(px, progressPct, m_gameState.m_currentProgress);
     }
 
+    void handleButton(bool down, int button, bool player1) {
+        if (gdpp::core::SessionManager::get().isAutoplay()) {
+            return;
+        }
+        GJBaseGameLayer::handleButton(down, button, player1);
+    }
+
+    void processQueuedButtons(float dt, bool clearInputQueue) {
+        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
+        this->processAutoplay();
+#ifdef GEODE_IS_MACOS
+        this->tickGDPP();
+#endif
+    }
+
 #ifndef GEODE_IS_MACOS
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-        this->tickGDPP();
-    }
-#else
-    void processQueuedButtons(float dt, bool clearInputQueue) {
-        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
+        this->processAutoplay();
         this->tickGDPP();
     }
 #endif

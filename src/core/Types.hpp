@@ -8,7 +8,13 @@ namespace gdpp::core {
 
     constexpr double PHYSICS_TPS = 240.0;
     constexpr double HALF_TICK_TPS = 480.0;
-    constexpr uint32_t PROFILE_SCHEMA_VERSION = 2;
+    constexpr uint32_t PROFILE_SCHEMA_VERSION = 3;
+
+    enum class SessionMode : uint8_t {
+        None,
+        SafeNoclipPP,
+        Autoplay
+    };
 
     /// @brief Converts GD 2.208+ `m_gameState.m_currentProgress` (480 half-ticks/s) to 240 TPS ticks.
     [[nodiscard]] constexpr uint32_t halfTicksToTicks(uint32_t rawHalfTickProgress) noexcept {
@@ -148,12 +154,14 @@ namespace gdpp::core {
     };
 
     struct LivePPRunState {
+        SessionMode mode = SessionMode::None;
         int32_t levelId = 0;
         int32_t levelVersion = 0;
         int32_t starsCount = 0;
         bool isRated = true;
         bool active = false;
         bool completed = false;
+        bool autoplayHolding = false;
         float currentPP = 0.f;
         float earnedBasePP = 0.f;
         float maxPossiblePP = 0.f;
@@ -172,7 +180,7 @@ namespace gdpp::core {
         std::vector<SectionRunState> sections;
 
         [[nodiscard]] float rankedPP() const noexcept {
-            return (isRated && integrity.isRanked) ? currentPP : 0.f;
+            return (mode == SessionMode::SafeNoclipPP && isRated && integrity.isRanked) ? currentPP : 0.f;
         }
     };
 

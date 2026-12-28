@@ -72,7 +72,13 @@ if (GDPP_BUILD_MOD)
     )
 
     target_include_directories(${PROJECT_NAME} PRIVATE src)
-    target_link_libraries(${PROJECT_NAME} gdpp_core)
+
+    # .gdr2 binary replay export/import (matching eclipse_ulyx's libGDR format)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    CPMAddPackage("gh:prevter/msgpack-for-matjson#12edd5a")
+    CPMAddPackage("gh:maxnut/GDR-converter#71104a9")
+
+    target_link_libraries(${PROJECT_NAME} gdpp_core GDRconverter libGDR)
 
     setup_geode_mod(${PROJECT_NAME})
 

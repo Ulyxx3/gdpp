@@ -1,4 +1,5 @@
 #include "SessionManager.hpp"
+#include "PathProvider.hpp"
 
 #include <algorithm>
 
@@ -23,19 +24,39 @@ namespace gdpp::core {
         int32_t starsCount
     ) {
         m_armed = true;
+        m_armedMode = SessionMode::SafeNoclipPP;
         m_armedLevelId = levelId;
         m_armedLevelVersion = levelVersion;
         m_armedStarsCount = starsCount;
         m_hasArmedStars = true;
+        m_armedAutoplayInputs.clear();
+        m_levelName = std::move(levelName);
+    }
+
+    void SessionManager::armForAutoplay(
+        int32_t levelId,
+        int32_t levelVersion,
+        std::string levelName,
+        std::vector<TickInput> replayInputs
+    ) {
+        m_armed = true;
+        m_armedMode = SessionMode::Autoplay;
+        m_armedLevelId = levelId;
+        m_armedLevelVersion = levelVersion;
+        m_armedStarsCount = 0;
+        m_hasArmedStars = true;
+        m_armedAutoplayInputs = sanitizeTickInputs(std::move(replayInputs));
         m_levelName = std::move(levelName);
     }
 
     void SessionManager::disarm() {
         m_armed = false;
+        m_armedMode = SessionMode::None;
         m_armedLevelId = 0;
         m_armedLevelVersion = 0;
         m_armedStarsCount = 0;
         m_hasArmedStars = false;
+        m_armedAutoplayInputs.clear();
     }
 
     bool SessionManager::isArmedForLevel(int32_t levelId) const noexcept {
@@ -44,6 +65,7 @@ namespace gdpp::core {
 
     void SessionManager::cacheProfile(LevelDifficultyProfile profile) {
         const uint64_t key = profileCacheKey(profile.levelId, profile.levelVersion);
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
         m_profileCache[key] = std::move(profile);
     }
 
@@ -51,6 +73,7 @@ namespace gdpp::core {
         int32_t levelId,
         int32_t levelVersion
     ) const {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
         auto it = m_profileCache.find(profileCacheKey(levelId, levelVersion));
         if (it == m_profileCache.end()) {
             return std::nullopt;
@@ -64,11 +87,18 @@ namespace gdpp::core {
         std::optional<LevelDifficultyProfile> profile,
         std::optional<int32_t> starsCountOverride
     ) {
+        const SessionMode launchMode = (m_armed && m_armedMode == SessionMode::Autoplay)
+            ? SessionMode::Autoplay
+            : SessionMode::SafeNoclipPP;
         const bool hadArmedStars = m_hasArmedStars;
         const int32_t armedStars = m_armedStarsCount;
+        std::vector<TickInput> autoplayInputs = std::move(m_armedAutoplayInputs);
+
         m_armed = false;
+        m_armedMode = SessionMode::None;
         m_hasArmedStars = false;
         m_armedStarsCount = 0;
+        m_armedAutoplayInputs.clear();
 
         if (profile.has_value()) {
             m_profile = std::move(profile);
@@ -76,10 +106,19 @@ namespace gdpp::core {
             m_profile = getCachedProfile(levelId, levelVersion);
         }
 
+        m_autoplayInputs = (launchMode == SessionMode::Autoplay)
+            ? sanitizeTickInputs(std::move(autoplayInputs))
+            : std::vector<TickInput>{};
+        m_autoplayCursor = 0;
+
         m_state = LivePPRunState{};
+        m_state.mode = launchMode;
         m_state.levelId = levelId;
         m_state.levelVersion = levelVersion;
-        if (starsCountOverride.has_value()) {
+        if (launchMode == SessionMode::Autoplay) {
+            m_state.starsCount = 0;
+            m_state.isRated = false;
+        } else if (starsCountOverride.has_value()) {
             m_state.starsCount = *starsCountOverride;
             m_state.isRated = (*starsCountOverride > 0);
         } else if (hadArmedStars) {
@@ -91,14 +130,20 @@ namespace gdpp::core {
         }
         m_state.active = true;
         m_state.completed = false;
+        m_state.autoplayHolding = false;
 
         m_ppEngine.loadProfile(m_profile);
         if (m_profile.has_value()) {
-            m_state.maxPossiblePP = m_profile->maxPP;
+            m_state.maxPossiblePP = (launchMode == SessionMode::Autoplay) ? 0.f : m_profile->maxPP;
             m_ppEngine.syncToState(m_state);
+            if (launchMode == SessionMode::Autoplay) {
+                m_state.maxPossiblePP = 0.f;
+            }
         }
 
-        if (!m_state.isRated) {
+        if (launchMode == SessionMode::Autoplay) {
+            m_state.integrity.addViolation("Autoplay");
+        } else if (!m_state.isRated) {
             m_state.integrity.addViolation("UnratedLevel");
         }
 
@@ -188,8 +233,17 @@ namespace gdpp::core {
         m_state.cleanSections = 0;
         m_state.failedSections = 0;
         m_state.chokeHudStatus = ChokeHudStatus::Clean;
+        m_state.autoplayHolding = false;
+        m_autoplayCursor = 0;
         m_state.integrity = std::move(integrity);
-        if (!m_state.isRated) {
+        if (m_state.mode == SessionMode::Autoplay) {
+            m_state.maxPossiblePP = 0.f;
+            bool hasAuto = false;
+            for (auto const& v : m_state.integrity.violations) {
+                if (v == "Autoplay") { hasAuto = true; break; }
+            }
+            if (!hasAuto) m_state.integrity.addViolation("Autoplay");
+        } else if (!m_state.isRated) {
             bool hasUnrated = false;
             for (auto const& v : m_state.integrity.violations) {
                 if (v == "UnratedLevel") {
@@ -298,12 +352,33 @@ namespace gdpp::core {
         return m_ppEngine.drainEvents();
     }
 
+    std::vector<TickInput> SessionManager::pollAutoplayInputs(uint32_t rawHalfTickProgress) {
+        std::vector<TickInput> due;
+        if (!m_state.active || m_state.mode != SessionMode::Autoplay || m_state.completed) {
+            return due;
+        }
+        const uint32_t tick = halfTicksToTicks(rawHalfTickProgress);
+        while (m_autoplayCursor < m_autoplayInputs.size() &&
+               m_autoplayInputs[m_autoplayCursor].tick <= tick) {
+            auto const& inp = m_autoplayInputs[m_autoplayCursor++];
+            if (!inp.isPlayer2) {
+                m_state.autoplayHolding = inp.isPress;
+            }
+            due.push_back(inp);
+        }
+        return due;
+    }
+
     void SessionManager::endSession() {
         m_armed = false;
+        m_armedMode = SessionMode::None;
         m_armedLevelId = 0;
         m_armedLevelVersion = 0;
         m_armedStarsCount = 0;
         m_hasArmedStars = false;
+        m_armedAutoplayInputs.clear();
+        m_autoplayInputs.clear();
+        m_autoplayCursor = 0;
         m_levelName.clear();
         m_wouldDieTick = false;
         m_deadLastTick = false;

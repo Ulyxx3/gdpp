@@ -14,6 +14,9 @@ namespace gdpp::core {
 
     using ProgressCallback = std::function<void(float progress01)>;
 
+    /// @brief Sorts inputs and removes invalid release-before-press and duplicate state entries.
+    [[nodiscard]] std::vector<TickInput> sanitizeTickInputs(std::vector<TickInput> inputs);
+
     struct HumanConstraints {
         float maxSustainedCps = 12.0f;  // Over 0.5s window (120 ticks)
         float maxBurstCps = 16.0f;      // Over 0.15s window (36 ticks)

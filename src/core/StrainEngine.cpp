@@ -37,7 +37,7 @@ namespace gdpp::core {
 
         double precisionTightness(uint16_t windowTicks) noexcept {
             const double wTicks = std::max(1.0, static_cast<double>(windowTicks));
-            return 1.0 / (1.0 + std::pow(wTicks / 5.2, 2.0));
+            return 1.0 / (1.0 + std::pow(wTicks / 4.8, 2.15));
         }
 
     } // namespace
@@ -49,28 +49,20 @@ namespace gdpp::core {
         const double windowMs = wTicks * msPerTick;
         const double sigmaMs = std::max(1.0, static_cast<double>(m_config.humanSigmaMs));
 
-        // Precision-first kernel: narrow 1-4 tick gaps dominate over raw CPS.
+        // Pure frame-window gap tightness (ZERO CPS contribution).
         const double prec = precisionTightness(action.windowTicks);
         const double pPass = std::erf(windowMs / (2.0 * SQRT2 * sigmaMs));
-        const double baseWin = std::max(0.10, std::pow(1.0 / std::max(0.04, pPass), 0.68) - 0.80);
-        const double kWin = baseWin * (0.35 + 1.45 * prec);
-
-        // Couple CPS strongly to window tightness: forgiving high-CPS spam is attenuated,
-        // while tight precision spam compounds sharply.
-        const double cps = std::max(0.0, static_cast<double>(safeFinite(action.localCps)));
-        const double cpsExcess = std::max(0.0, cps - 3.5);
-        const double kCps = 1.0
-            + 0.10 * std::log1p(cpsExcess * 0.45)
-            + 0.55 * prec * std::pow(cpsExcess / 6.0, 0.85);
+        const double baseWin = std::max(0.08, std::pow(1.0 / std::max(0.04, pPass), 0.72) - 0.82);
+        const double kWin = baseWin * (0.30 + 1.55 * prec);
 
         const double kMode = modeMultiplier(action.mode);
         const double kSpeed = speedMultiplier(safeFinite(action.speedMult, 1.0f));
-        const double kTrans = action.isTransition ? 1.14 : 1.00;
+        const double kTrans = action.isTransition ? 1.12 : 1.00;
 
         // Tight releases (e.g. wave/ship/robot micro-releases) carry near-full weight; wide releases scale down.
         const double kRelease = action.isPress ? 1.00 : (action.windowTicks <= 4 ? 0.90 : 0.70);
 
-        const double injection = kWin * kCps * kMode * kSpeed * kTrans * kRelease;
+        const double injection = kWin * kMode * kSpeed * kTrans * kRelease;
         return safeFinite(static_cast<float>(std::max(0.0, injection)));
     }
 
@@ -126,7 +118,9 @@ namespace gdpp::core {
         for (auto& action : actions) {
             const double dtSec = static_cast<double>(action.tick - prevTick) / PHYSICS_TPS;
             const double prec = precisionTightness(action.windowTicks);
-            const double effDecay = std::pow(decayBase, 1.0 + 1.2 * (1.0 - prec));
+            // Wide gaps decay almost immediately so forgiving spam cannot snowball;
+            // only genuine tight 1-4t chains compound strongly.
+            const double effDecay = std::pow(decayBase, 1.0 + 2.2 * (1.0 - prec));
             runningStrain = runningStrain * std::pow(effDecay, std::max(0.0, dtSec))
                 + static_cast<double>(computeActionInjection(action));
             action.strainValue = safeFinite(static_cast<float>(runningStrain));
@@ -156,9 +150,8 @@ namespace gdpp::core {
                     ? action.windowTicks
                     : std::min(bucket.minWindowTicks, action.windowTicks);
             }
-            if (bucket.peakCps >= m_config.spamCpsThreshold) {
-                bucket.isSpamSection = true;
-            }
+            // Spam-band tagging disabled in pure gap-only mode.
+            bucket.isSpamSection = false;
         }
 
         // Smooth decay tail across empty buckets so difficulty curves exhibit continuous osu!-style decay.
@@ -196,7 +189,7 @@ namespace gdpp::core {
         profile.peakStrain = safeFinite(peakStrain);
         profile.spamBucketCount = spamCount;
 
-        // 3. osu! ppv2-style weighted strain sum -> recalibrated Star Rating & ~1200 PP Top-1 ceiling.
+        // 3. osu! ppv2-style weighted strain sum -> gap-only Star Rating & ~1200 PP Top-1 ceiling.
         std::sort(sortedStrains.begin(), sortedStrains.end(), std::greater<float>());
         double weightedDifficulty = 0.0;
         double weight = 1.0;
@@ -206,11 +199,11 @@ namespace gdpp::core {
         }
 
         const double starRating = (weightedDifficulty > 0.0)
-            ? 2.05 * std::pow(weightedDifficulty, 0.275)
+            ? 2.40 * std::pow(weightedDifficulty, 0.285)
             : 0.0;
         const double lengthBonus = 0.88 + 0.12 * std::min(1.3, static_cast<double>(activeBucketCount) / 65.0);
         const double rawPP = (starRating > 0.0)
-            ? 4.6 * std::pow(starRating, 2.38) * lengthBonus
+            ? 5.4 * std::pow(starRating, 2.36) * lengthBonus
             : 0.0;
         const double maxPP = (rawPP > 0.0)
             ? 1235.0 * std::tanh(rawPP / 1235.0)

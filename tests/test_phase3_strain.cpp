@@ -153,25 +153,36 @@ GDPP_TEST(IsolatedTightChokePointTaggedAndWeighted) {
     EXPECT_TRUE(foundMidChoke);
 }
 
-GDPP_TEST(HighCpsBurstCompoundsAndFlagsSpam) {
+GDPP_TEST(GapOnlyScoringIgnoresCpsInflation) {
     StrainEngine engine;
 
-    // Sparse clicks: same windowTicks (8) but far apart (2.0 CPS)
-    auto sparse = engine.computeProfile(
-        makeUniformActions(30, 8, 2.0f, 120, PlayerMode::Wave, 1.0f, false),
-        StrainProfileMeta{.levelId = 20, .levelVersion = 1, .levelLengthX = 6000.f}
+    // Identical gap window (12t) at 3 CPS vs 18 CPS:
+    // computeActionInjection MUST be identical regardless of localCps,
+    // and spamBucketCount MUST stay 0 in gap-only mode.
+    ActionWindow lowCpsAction{
+        .tick = 100, .xPos = 500.f, .isPress = true, .windowTicks = 12,
+        .windowMs = 50.f, .localCps = 3.0f, .mode = PlayerMode::Wave, .speedMult = 2.0f
+    };
+    ActionWindow highCpsAction = lowCpsAction;
+    highCpsAction.localCps = 18.0f;
+    EXPECT_NEAR(
+        engine.computeActionInjection(lowCpsAction),
+        engine.computeActionInjection(highCpsAction),
+        1e-5f
     );
 
-    // Rapid burst: same windowTicks (8) packed at 12 CPS
-    auto burst = engine.computeProfile(
-        makeUniformActions(30, 8, 12.0f, 20, PlayerMode::Wave, 1.0f, false),
-        StrainProfileMeta{.levelId = 21, .levelVersion = 1, .levelLengthX = 6000.f}
+    auto wideLow = engine.computeProfile(
+        makeUniformActions(100, 12, 3.0f, 80, PlayerMode::Wave, 2.0f, false),
+        StrainProfileMeta{.levelId = 20, .levelVersion = 1, .levelLengthX = 12000.f}
+    );
+    auto wideHigh = engine.computeProfile(
+        makeUniformActions(300, 12, 18.0f, 16, PlayerMode::Wave, 2.0f, false),
+        StrainProfileMeta{.levelId = 21, .levelVersion = 1, .levelLengthX = 12000.f}
     );
 
-    EXPECT_TRUE(burst.peakStrain > sparse.peakStrain * 2.5f);
-    EXPECT_TRUE(burst.starRating > sparse.starRating);
-    EXPECT_TRUE(burst.spamBucketCount > 0u);
-    EXPECT_EQ(sparse.spamBucketCount, 0u);
+    EXPECT_EQ(wideLow.spamBucketCount, 0u);
+    EXPECT_EQ(wideHigh.spamBucketCount, 0u);
+    EXPECT_TRUE(wideHigh.maxPP < 180.f);
 }
 
 GDPP_TEST(EdgeCasesEmptyAndSingleActionNoNaN) {
@@ -363,8 +374,54 @@ GDPP_TEST(PrecisionGapsDominateOverForgivingSpam) {
         StrainProfileMeta{.levelId = 99999902, .levelVersion = 1, .starsCount = 10, .levelLengthX = 12000.f}
     );
     EXPECT_TRUE(allFinite(grief));
-    EXPECT_TRUE(grief.maxPP >= 1050.f && grief.maxPP <= 1235.f);
-    EXPECT_TRUE(grief.starRating >= 11.5f && grief.starRating <= 14.5f);
+    EXPECT_TRUE(grief.maxPP >= 1000.f && grief.maxPP <= 1235.f);
+    EXPECT_TRUE(grief.starRating >= 11.0f && grief.starRating <= 14.5f);
+}
+
+GDPP_TEST(SanitizeTickInputsAndEditedFallback) {
+    // Unsorted with release-before-press, duplicate press, and same-tick cancel pair
+    std::vector<TickInput> messy = {
+        TickInput{.tick = 200, .isPress = false, .isPlayer2 = false},
+        TickInput{.tick = 10, .isPress = false, .isPlayer2 = false},  // invalid release before press
+        TickInput{.tick = 100, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 120, .isPress = true, .isPlayer2 = false},  // duplicate press while holding
+        TickInput{.tick = 300, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 300, .isPress = false, .isPlayer2 = false}  // zero-tick same-frame cancel
+    };
+
+    auto clean = sanitizeTickInputs(messy);
+    EXPECT_EQ(clean.size(), 2u);
+    EXPECT_EQ(clean[0].tick, 100u);
+    EXPECT_TRUE(clean[0].isPress);
+    EXPECT_EQ(clean[1].tick, 200u);
+    EXPECT_FALSE(clean[1].isPress);
+
+    // Trigger-blocked level: edited fallback must map all post-death presses across X cleanly
+    LevelData level;
+    auto mk = [](int32_t id, float x, float y) {
+        LevelObject o; o.id = id; o.x = x; o.y = y; return o;
+    };
+    for (float y = 15.f; y <= 255.f; y += 30.f) level.addObject(mk(1, 120.f, y));
+    level.addObject(mk(202, 260.f, 45.f)); // 2x speed portal
+    level.addObject(mk(8, 500.f, 120.f));
+    level.addObject(mk(8, 500.f, 170.f));
+    level.levelEndX = 1200.f;
+    level.finalize();
+
+    std::vector<TickInput> edited = {
+        TickInput{.tick = 120, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 135, .isPress = false, .isPlayer2 = false},
+        TickInput{.tick = 240, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 255, .isPress = false, .isPlayer2 = false},
+        TickInput{.tick = 360, .isPress = true, .isPlayer2 = false},
+        TickInput{.tick = 375, .isPress = false, .isPlayer2 = false}
+    };
+
+    WindowAnalyzer analyzer;
+    auto fb = analyzer.analyzeEditedInputsFallback(level, edited, 0.f);
+    EXPECT_EQ(fb.actions.size(), 3u);
+    EXPECT_TRUE(fb.actions[2].xPos > fb.actions[0].xPos);
+    EXPECT_TRUE(fb.tightestWindowTicks >= 1u);
 }
 
 GDPP_TEST(GdrExportRoundTripsThroughReplayProvider) {

@@ -7,6 +7,7 @@
 #include "ui/DifficultyGraphNode.hpp"
 #include "ui/LeaderboardPopup.hpp"
 #include "ui/LevelAnalysisPopup.hpp"
+#include "ui/MainThreadDispatch.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/FLAlertLayer.hpp>
@@ -22,6 +23,15 @@
 
 using namespace geode::prelude;
 
+namespace {
+    struct ScanTaskResult {
+        bool ok = false;
+        std::string error;
+        std::string levelName;
+        gdpp::core::LevelDifficultyProfile profile;
+    };
+} // namespace
+
 class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
     struct Fields {
         cocos2d::CCLabelBMFont* m_ratingBadge = nullptr;
@@ -29,15 +39,20 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         cocos2d::CCMenu* m_gdppMenu = nullptr;
         WeakRef<gdpp::ui::LevelAnalysisPopup> m_openPopup;
         std::shared_ptr<std::atomic<bool>> m_cancelFlag;
+        uint64_t m_pendingScanId = 0;
         bool m_scanning = false;
         bool m_fetchedRemote = false;
-    };
 
-    ~GDPPLevelInfoLayer() {
-        if (m_fields->m_cancelFlag) {
-            m_fields->m_cancelFlag->store(true, std::memory_order_relaxed);
+        ~Fields() {
+            if (m_cancelFlag) {
+                m_cancelFlag->store(true, std::memory_order_relaxed);
+            }
+            if (m_pendingScanId != 0) {
+                gdpp::ui::MainThreadRegistry<ScanTaskResult>::get().cancelTask(m_pendingScanId);
+                m_pendingScanId = 0;
+            }
         }
-    }
+    };
 
     void applyProfileToUI(gdpp::core::LevelDifficultyProfile const& profile) {
         const bool isRated = m_level && m_level->m_stars.value() > 0;
@@ -74,38 +89,36 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         const bool isRated = level->m_stars.value() > 0;
 
-        // Place GD-PP cleanly on the LEFT margin, clear of Back button, left-side-menu,
-        // difficulty face, progress bars, and right-side RobTop action buttons.
-        auto* leftMenu = this->getChildByID("left-side-menu");
-        const bool hasLeftMenu = leftMenu && leftMenu->getChildrenCount() > 0;
-        const float panelScale = (hasLeftMenu || winSize.width < 520.f) ? 0.82f : 0.92f;
-        const float panelX = hasLeftMenu ? 84.f : 56.f;
-        const float panelY = std::clamp(winSize.height * 0.5f - 2.f, 118.f, winSize.height - 102.f);
+        // Place GD-PP cleanly on the FAR-LEFT margin, right below the Back button and well
+        // clear of the difficulty face, "INSANE DEMON / 10*" label, and bottom-left buttons.
+        const float panelScale = (winSize.width < 520.f) ? 0.74f : 0.80f;
+        const float panelX = 40.f;
+        const float panelY = std::clamp(winSize.height - 116.f, 194.f, winSize.height - 102.f);
 
         auto* menu = CCMenu::create();
         menu->setID("gdpp-menu"_spr);
         menu->setPosition({panelX, panelY});
         menu->setScale(panelScale);
 
-        // Translucent card backdrop inside the panel
+        // Compact translucent card backdrop
         auto* card = CCDrawNode::create();
         card->m_bUseArea = false;
         std::array<CCPoint, 4> rect = {
-            CCPoint{-46.f, -58.f},
-            CCPoint{-46.f, 66.f},
-            CCPoint{46.f, 66.f},
-            CCPoint{46.f, -58.f}
+            CCPoint{-40.f, -58.f},
+            CCPoint{-40.f, 64.f},
+            CCPoint{40.f, 64.f},
+            CCPoint{40.f, -58.f}
         };
-        card->drawPolygon(rect.data(), rect.size(), {0.05f, 0.07f, 0.12f, 0.68f}, 0.6f, {0.38f, 0.46f, 0.65f, 0.55f});
+        card->drawPolygon(rect.data(), rect.size(), {0.05f, 0.07f, 0.12f, 0.72f}, 0.6f, {0.38f, 0.46f, 0.65f, 0.58f});
         menu->addChild(card, -1);
 
         // Clickable Star Rating + Max PP badge (opens LevelAnalysisPopup)
         auto* badge = CCLabelBMFont::create(
-            isRated ? "-- * | Unscanned" : "Unrated (No PP)",
+            isRated ? "-- * | Unscanned" : "Unrated",
             "goldFont.fnt"
         );
         badge->setID("gdpp-star-badge"_spr);
-        badge->setScale(0.36f);
+        badge->setScale(0.32f);
         auto* badgeBtn = CCMenuItemSpriteExtra::create(
             badge,
             this,
@@ -115,35 +128,35 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         menu->addChild(badgeBtn);
         m_fields->m_ratingBadge = badge;
 
-        // Clickable compact Difficulty Curve preview (also opens LevelAnalysisPopup)
-        auto* miniGraph = gdpp::ui::DifficultyGraphNode::create({82.f, 24.f}, gdpp::ui::GraphStyle::Compact);
+        // Clickable sleek Difficulty Curve preview (also opens LevelAnalysisPopup)
+        auto* miniGraph = gdpp::ui::DifficultyGraphNode::create({70.f, 22.f}, gdpp::ui::GraphStyle::Compact);
         miniGraph->setID("gdpp-mini-graph"_spr);
         auto* graphBtn = CCMenuItemSpriteExtra::create(
             miniGraph,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPOpenAnalysis)
         );
-        graphBtn->setPosition({0.f, 32.f});
+        graphBtn->setPosition({0.f, 33.f});
         menu->addChild(graphBtn);
         m_fields->m_miniGraph = miniGraph;
 
-        // "Scan" button — runs async LevelData -> BeamSearchSolver -> WindowAnalyzer -> StrainEngine
-        auto* scanSpr = ButtonSprite::create("Scan", 68, true, "bigFont.fnt", "GJ_button_05.png", 21.f, 0.42f);
+        // "Scan" button
+        auto* scanSpr = ButtonSprite::create("Scan", 62, true, "bigFont.fnt", "GJ_button_05.png", 20.f, 0.40f);
         auto* scanBtn = CCMenuItemSpriteExtra::create(
             scanSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPScan)
         );
         scanBtn->setID("gdpp-scan-btn"_spr);
-        scanBtn->setPosition({0.f, 5.f});
+        scanBtn->setPosition({0.f, 7.f});
         menu->addChild(scanBtn);
 
-        // "Play PP" button (arms hardened Safe-Noclip PP Mode and launches the level)
+        // "Play PP" button
         auto* playSpr = ButtonSprite::create(
             isRated ? "Play PP" : "Practice",
-            68, true, "bigFont.fnt",
+            62, true, "bigFont.fnt",
             isRated ? "GJ_button_01.png" : "GJ_button_04.png",
-            21.f, 0.40f
+            20.f, 0.36f
         );
         auto* playBtn = CCMenuItemSpriteExtra::create(
             playSpr,
@@ -151,18 +164,18 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             menu_selector(GDPPLevelInfoLayer::onGDPPPlay)
         );
         playBtn->setID("gdpp-play-btn"_spr);
-        playBtn->setPosition({0.f, -20.f});
+        playBtn->setPosition({0.f, -18.f});
         menu->addChild(playBtn);
 
-        // "Ranks" button (opens Global Leaderboard & Profile popup)
-        auto* ranksSpr = ButtonSprite::create("Ranks", 68, true, "bigFont.fnt", "GJ_button_04.png", 21.f, 0.42f);
+        // "Ranks" button
+        auto* ranksSpr = ButtonSprite::create("Ranks", 62, true, "bigFont.fnt", "GJ_button_04.png", 20.f, 0.38f);
         auto* ranksBtn = CCMenuItemSpriteExtra::create(
             ranksSpr,
             this,
             menu_selector(GDPPLevelInfoLayer::onGDPPRanks)
         );
         ranksBtn->setID("gdpp-ranks-btn"_spr);
-        ranksBtn->setPosition({0.f, -45.f});
+        ranksBtn->setPosition({0.f, -43.f});
         menu->addChild(ranksBtn);
 
         this->addChild(menu, 20);
@@ -218,7 +231,7 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
                     opt->starsCount = starsCount;
                 }
                 gdpp::core::SessionManager::get().cacheProfile(*opt);
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->applyProfileToUI(*opt);
                 }
             }
@@ -229,7 +242,32 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         if (m_fields->m_cancelFlag) {
             m_fields->m_cancelFlag->store(true, std::memory_order_relaxed);
         }
+        if (m_fields->m_pendingScanId != 0) {
+            gdpp::ui::MainThreadRegistry<ScanTaskResult>::get().cancelTask(m_fields->m_pendingScanId);
+            m_fields->m_pendingScanId = 0;
+        }
         LevelInfoLayer::onBack(sender);
+    }
+
+    void onGDPPWatchBot(std::vector<gdpp::core::TickInput> inputs) {
+        if (!m_level) {
+            return;
+        }
+        if (inputs.empty()) {
+            FLAlertLayer::create(
+                "Watch Bot",
+                "No scanned click inputs are available yet. Click <cy>Scan</c> or <cj>Load Replay</c> first.",
+                "OK"
+            )->show();
+            return;
+        }
+        gdpp::core::SessionManager::get().armForAutoplay(
+            m_level->m_levelID.value(),
+            m_level->m_levelVersion,
+            m_level->m_levelName,
+            std::move(inputs)
+        );
+        this->onPlay(nullptr);
     }
 
     void onGDPPOpenAnalysis(CCObject* /*sender*/) {
@@ -245,18 +283,23 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
             m_level,
             std::move(cached),
             [selfRef]() {
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->onGDPPScan(nullptr);
                 }
             },
             [selfRef](gdpp::core::LevelDifficultyProfile const& updated) {
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->applyProfileToUI(updated);
                 }
             },
             [selfRef]() {
-                if (auto self = selfRef.lock()) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
                     self->onGDPPPlay(nullptr);
+                }
+            },
+            [selfRef](std::vector<gdpp::core::TickInput> inputs) {
+                if (auto self = selfRef.lock(); self && self->getParent()) {
+                    self->onGDPPWatchBot(std::move(inputs));
                 }
             }
         );
@@ -316,34 +359,63 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
         std::string levelName = m_level->m_levelName;
         WeakRef<GDPPLevelInfoLayer> selfRef = this;
 
-        std::thread([selfRef, cancelFlag, decompressed = std::move(decompressed),
+        // Register main-thread-only callback so the worker thread NEVER touches WeakRef/CCNode!
+        const uint64_t reqId = gdpp::ui::MainThreadRegistry<ScanTaskResult>::get().registerTask(
+            [selfRef](ScanTaskResult res) mutable {
+                if (!res.ok) {
+                    if (auto self = selfRef.lock(); self && self->getParent()) {
+                        self->m_fields->m_scanning = false;
+                        self->m_fields->m_pendingScanId = 0;
+                        if (self->m_fields->m_ratingBadge) {
+                            self->m_fields->m_ratingBadge->setString("-- * | Err");
+                        }
+                        FLAlertLayer::create("GD-PP Scan Failed", res.error, "OK")->show();
+                    }
+                    return;
+                }
+
+                gdpp::core::SessionManager::get().cacheProfile(res.profile);
+                if (gdpp::net::SupabaseClient::isConfigured() && res.profile.levelId > 0) {
+                    gdpp::net::SupabaseClient::uploadLevelProfile(res.profile, res.levelName);
+                }
+                auto self = selfRef.lock();
+                if (!self || !self->getParent()) {
+                    return;
+                }
+                self->m_fields->m_scanning = false;
+                self->m_fields->m_pendingScanId = 0;
+                self->applyProfileToUI(res.profile);
+
+                if (!self->m_fields->m_openPopup.lock()) {
+                    self->onGDPPOpenAnalysis(nullptr);
+                }
+            }
+        );
+        m_fields->m_pendingScanId = reqId;
+
+        std::thread([reqId, cancelFlag, decompressed = std::move(decompressed),
                      solverCfg, levelId, levelVersion, starsCount,
                      levelName = std::move(levelName)]() mutable {
             gdpp::core::LevelData levelData;
             auto parseRes = levelData.parseDecompressed(decompressed);
 
             if (!parseRes.ok) {
-                Loader::get()->queueInMainThread([selfRef, err = parseRes.error]() {
-                    if (auto self = selfRef.lock()) {
-                        self->m_fields->m_scanning = false;
-                        if (self->m_fields->m_ratingBadge) {
-                            self->m_fields->m_ratingBadge->setString("-- * | Err");
-                        }
-                        FLAlertLayer::create("GD-PP Scan Failed", err, "OK")->show();
-                    }
-                });
+                ScanTaskResult out;
+                out.ok = false;
+                out.error = parseRes.error;
+                gdpp::ui::MainThreadRegistry<ScanTaskResult>::get().dispatch(reqId, cancelFlag, std::move(out));
                 return;
             }
 
             gdpp::core::BeamSearchSolver solver(solverCfg);
             auto pathRes = solver.computePath(levelData, nullptr, cancelFlag.get());
-            if (pathRes.cancelled) {
+            if (pathRes.cancelled || cancelFlag->load(std::memory_order_relaxed)) {
                 return;
             }
 
             gdpp::core::WindowAnalyzer analyzer;
             auto winRes = analyzer.analyze(levelData, pathRes.inputs, nullptr, cancelFlag.get());
-            if (winRes.cancelled) {
+            if (winRes.cancelled || cancelFlag->load(std::memory_order_relaxed)) {
                 return;
             }
 
@@ -375,25 +447,11 @@ class $modify(GDPPLevelInfoLayer, LevelInfoLayer) {
                 .solverConfidence = confidence,
                 .sourceInputs = std::move(pathRes.inputs)
             };
-            auto profile = strain.computeProfile(std::move(winRes.actions), meta);
-
-            Loader::get()->queueInMainThread([selfRef, levelName = std::move(levelName), profile = std::move(profile)]() mutable {
-                gdpp::core::SessionManager::get().cacheProfile(profile);
-                if (gdpp::net::SupabaseClient::isConfigured() && profile.levelId > 0) {
-                    gdpp::net::SupabaseClient::uploadLevelProfile(profile, levelName);
-                }
-                auto self = selfRef.lock();
-                if (!self) {
-                    return;
-                }
-                self->m_fields->m_scanning = false;
-                self->applyProfileToUI(profile);
-
-                // Open the full interactive analysis popup if not already open.
-                if (!self->m_fields->m_openPopup.lock()) {
-                    self->onGDPPOpenAnalysis(nullptr);
-                }
-            });
+            ScanTaskResult out;
+            out.ok = true;
+            out.levelName = std::move(levelName);
+            out.profile = strain.computeProfile(std::move(winRes.actions), meta);
+            gdpp::ui::MainThreadRegistry<ScanTaskResult>::get().dispatch(reqId, cancelFlag, std::move(out));
         }).detach();
     }
 

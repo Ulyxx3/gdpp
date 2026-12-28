@@ -67,22 +67,18 @@ namespace gdpp::core {
 
         float computeLocalCps(std::vector<TickInput> const& inputs, size_t actionIdx) noexcept {
             const uint32_t centerTick = inputs[actionIdx].tick;
-
-            auto countPressesInHalfWindow = [&](uint32_t halfWindowTicks) noexcept {
-                uint32_t presses = 0;
-                for (auto const& inp : inputs) {
-                    if (inp.isPlayer2 || !inp.isPress) continue;
-                    uint32_t diff = (inp.tick > centerTick) ? (inp.tick - centerTick) : (centerTick - inp.tick);
-                    if (diff <= halfWindowTicks) {
-                        ++presses;
-                    }
+            // Count PRESSES ONLY over a centered 1.0s sliding window (±120 ticks) so
+            // press/release pairs or tiny bursts never report phantom ~19 CPS spikes.
+            constexpr uint32_t HALF_WINDOW_TICKS = 120u; // 1.0s total width
+            uint32_t presses = 0;
+            for (auto const& inp : inputs) {
+                if (inp.isPlayer2 || !inp.isPress) continue;
+                uint32_t diff = (inp.tick > centerTick) ? (inp.tick - centerTick) : (centerTick - inp.tick);
+                if (diff <= HALF_WINDOW_TICKS) {
+                    ++presses;
                 }
-                double windowSec = (static_cast<double>(halfWindowTicks) * 2.0) / PHYSICS_TPS;
-                return static_cast<float>(static_cast<double>(presses) / std::max(0.05, windowSec));
-            };
-
-            // Max of 1.0s centered window (±120 ticks) and 0.5s burst window (±60 ticks).
-            return std::max(countPressesInHalfWindow(120u), countPressesInHalfWindow(60u));
+            }
+            return static_cast<float>(presses);
         }
 
     } // namespace
@@ -587,8 +583,8 @@ namespace gdpp::core {
         }
         flushCluster();
 
-        // Deduplicate synthesized fallback actions closer than 12 ticks (20 CPS ceiling) so
-        // overlapping deco hazards + orbs at near-identical X don't inflate fake CPS.
+        // Deduplicate synthesized fallback actions closer than 18 ticks (~13.3 CPS spacing) so
+        // overlapping deco hazards + orbs at near-identical X don't invent phantom micro-taps.
         if (actions.size() > 1) {
             std::sort(actions.begin(), actions.end(), [](ActionWindow const& a, ActionWindow const& b) {
                 return a.tick < b.tick;
@@ -596,7 +592,7 @@ namespace gdpp::core {
             std::vector<ActionWindow> deduped;
             deduped.reserve(actions.size());
             for (auto const& a : actions) {
-                if (!deduped.empty() && a.tick >= deduped.back().tick && (a.tick - deduped.back().tick) < 12u) {
+                if (!deduped.empty() && a.tick >= deduped.back().tick && (a.tick - deduped.back().tick) < 18u) {
                     if (a.windowTicks < deduped.back().windowTicks) {
                         deduped.back().windowTicks = a.windowTicks;
                         deduped.back().windowMs = a.windowMs;
@@ -609,18 +605,17 @@ namespace gdpp::core {
             actions = std::move(deduped);
         }
 
-        // Compute local CPS across synthesized actions (max of 1.0s & 0.5s centered windows).
+        // Compute informational local CPS (presses per 1.0s centered window, no 0.5s doubling).
         uint16_t tightest = std::numeric_limits<uint16_t>::max();
         for (size_t i = 0; i < actions.size(); ++i) {
             const uint32_t t0 = actions[i].tick;
             uint32_t c1s = 0;
-            uint32_t c05s = 0;
             for (auto const& other : actions) {
+                if (!other.isPress) continue;
                 uint32_t d = (other.tick > t0) ? (other.tick - t0) : (t0 - other.tick);
                 if (d <= 120u) ++c1s;
-                if (d <= 60u) ++c05s;
             }
-            float cps = std::max(static_cast<float>(c1s), static_cast<float>(c05s) * 2.f);
+            float cps = static_cast<float>(c1s);
             actions[i].localCps = cps;
             result.peakCps = std::max(result.peakCps, cps);
             tightest = std::min(tightest, actions[i].windowTicks);
@@ -628,6 +623,146 @@ namespace gdpp::core {
 
         result.tightestWindowTicks = (tightest == std::numeric_limits<uint16_t>::max()) ? 0 : tightest;
         result.actions = std::move(actions);
+        return result;
+    }
+
+    WindowAnalysisResult WindowAnalyzer::analyzeEditedInputsFallback(
+        LevelData const& level,
+        std::vector<TickInput> const& inputs,
+        float startX
+    ) const {
+        WindowAnalysisResult result;
+        result.baselineSurvived = false;
+        if (inputs.empty()) {
+            return result;
+        }
+
+        // Collect sorted portals and interactive hazards/orbs for X-to-corridor mapping.
+        std::vector<LevelObject const*> sorted;
+        sorted.reserve(level.objects.size());
+        for (auto const& obj : level.objects) {
+            if (obj.category == ObjectCategory::Portal ||
+                obj.category == ObjectCategory::Orb ||
+                obj.category == ObjectCategory::Hazard ||
+                obj.category == ObjectCategory::Solid) {
+                sorted.push_back(&obj);
+            }
+        }
+        std::sort(sorted.begin(), sorted.end(), [](LevelObject const* a, LevelObject const* b) {
+            return a->x < b->x;
+        });
+
+        PlayerMode mode = level.header.startMode;
+        float speedMult = level.header.startSpeedMult;
+        bool isMini = level.header.startMini;
+        float lastTransitionX = -10000.f;
+        float curX = 0.f;
+        uint32_t curTick = 0;
+        size_t portalCursor = 0;
+
+        auto advancePortalsUpTo = [&](float targetX) {
+            while (portalCursor < sorted.size() && sorted[portalCursor]->x <= targetX) {
+                auto const* o = sorted[portalCursor++];
+                if (o->category != ObjectCategory::Portal) continue;
+                bool changed = false;
+                switch (o->portalType) {
+                    case PortalType::Cube:   mode = PlayerMode::Cube; changed = true; break;
+                    case PortalType::Ship:   mode = PlayerMode::Ship; changed = true; break;
+                    case PortalType::Ball:   mode = PlayerMode::Ball; changed = true; break;
+                    case PortalType::UFO:    mode = PlayerMode::UFO; changed = true; break;
+                    case PortalType::Wave:   mode = PlayerMode::Wave; changed = true; break;
+                    case PortalType::Robot:  mode = PlayerMode::Robot; changed = true; break;
+                    case PortalType::Spider: mode = PlayerMode::Spider; changed = true; break;
+                    case PortalType::Swing:  mode = PlayerMode::Swing; changed = true; break;
+                    case PortalType::Mini:       isMini = true; changed = true; break;
+                    case PortalType::NormalSize: isMini = false; changed = true; break;
+                    case PortalType::Speed05x: speedMult = 0.5f; changed = true; break;
+                    case PortalType::Speed1x:  speedMult = 1.0f; changed = true; break;
+                    case PortalType::Speed2x:  speedMult = 2.0f; changed = true; break;
+                    case PortalType::Speed3x:  speedMult = 3.0f; changed = true; break;
+                    case PortalType::Speed4x:  speedMult = 4.0f; changed = true; break;
+                    default: break;
+                }
+                if (changed) lastTransitionX = o->x;
+            }
+        };
+
+        const float msPerTick = static_cast<float>(1000.0 / PHYSICS_TPS);
+        uint16_t tightest = std::numeric_limits<uint16_t>::max();
+        result.actions.reserve(inputs.size());
+
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto const& inp = inputs[i];
+            if (inp.tick > curTick) {
+                float speed = std::max(100.f, PhysicsSim::horizontalSpeed(speedMult));
+                float dt = static_cast<float>(inp.tick - curTick) / static_cast<float>(PHYSICS_TPS);
+                curX += speed * dt;
+                curTick = inp.tick;
+                advancePortalsUpTo(curX);
+            }
+
+            if (curX < startX || inp.isPlayer2 || !inp.isPress) {
+                continue;
+            }
+
+            // Estimate vertical corridor gap near curX.
+            auto it = std::lower_bound(sorted.begin(), sorted.end(), curX - 45.f,
+                [](LevelObject const* o, float x) { return o->x < x; });
+            float bestAbove = 1e9f;
+            float bestBelow = -1e9f;
+            uint32_t hazardCount = 0;
+            float refY = 120.f;
+            float ySum = 0.f;
+            uint32_t yCount = 0;
+            for (auto jt = it; jt != sorted.end() && (*jt)->x <= curX + 45.f; ++jt) {
+                if ((*jt)->category == ObjectCategory::Hazard || (*jt)->category == ObjectCategory::Solid) {
+                    ySum += (*jt)->y;
+                    ++yCount;
+                    if ((*jt)->category == ObjectCategory::Hazard) ++hazardCount;
+                }
+            }
+            if (yCount > 0) refY = ySum / static_cast<float>(yCount);
+            for (auto jt = it; jt != sorted.end() && (*jt)->x <= curX + 45.f; ++jt) {
+                if ((*jt)->category != ObjectCategory::Hazard && (*jt)->category != ObjectCategory::Solid) continue;
+                if ((*jt)->y > refY + 12.f) bestAbove = std::min(bestAbove, (*jt)->y);
+                else if ((*jt)->y < refY - 12.f) bestBelow = std::max(bestBelow, (*jt)->y);
+            }
+            float gapY = (bestAbove < 1e8f && bestBelow > -1e8f) ? std::max(18.f, bestAbove - bestBelow) : 140.f;
+            float speedFactor = std::clamp(PhysicsSim::horizontalSpeed(speedMult) / 311.58f, 0.8f, 1.9f);
+
+            float winTicksF = 14.f;
+            if (gapY < 60.f) {
+                winTicksF = 1.8f + 3.2f * std::clamp((gapY - 22.f) / 38.f, 0.f, 1.f);
+            } else if (gapY < 95.f) {
+                winTicksF = 5.0f + 7.0f * ((gapY - 60.f) / 35.f);
+            } else if (hazardCount >= 3u) {
+                winTicksF = 6.5f;
+            }
+            if (isMini) winTicksF *= 0.90f;
+            winTicksF /= std::pow(speedFactor, 0.35f);
+
+            uint16_t winTicks = static_cast<uint16_t>(std::clamp(std::lround(winTicksF), 1l, 28l));
+            float cps = computeLocalCps(inputs, i);
+            float speed = std::max(100.f, PhysicsSim::horizontalSpeed(speedMult));
+            bool isTrans = std::fabs(curX - lastTransitionX) <= speed * 0.5f;
+
+            result.actions.push_back(ActionWindow{
+                .tick = inp.tick,
+                .xPos = curX,
+                .isPress = true,
+                .windowTicks = winTicks,
+                .windowMs = static_cast<float>(winTicks) * msPerTick,
+                .localCps = cps,
+                .mode = mode,
+                .speedMult = speedMult,
+                .isTransition = isTrans,
+                .strainValue = 0.f
+            });
+            result.peakCps = std::max(result.peakCps, cps);
+            tightest = std::min(tightest, winTicks);
+        }
+
+        result.tightestWindowTicks = (tightest == std::numeric_limits<uint16_t>::max()) ? 0 : tightest;
         return result;
     }
 

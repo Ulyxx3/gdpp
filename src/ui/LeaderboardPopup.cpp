@@ -1,11 +1,14 @@
 #include "LeaderboardPopup.hpp"
+#include "net/ArgonAuth.hpp"
 #include "ui/PlayerProfilePopup.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/binding/FLAlertLayer.hpp>
 #include <Geode/binding/GJAccountManager.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 
 using namespace geode::prelude;
 
@@ -41,6 +44,11 @@ namespace gdpp::ui {
         m_levelName = std::move(levelName);
         if (auto* am = GJAccountManager::sharedState()) {
             m_selfAccountId = am->m_accountID;
+            std::string lower = am->m_username;
+            for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (lower == "ulyxx3") {
+                m_isModerator = true;
+            }
         }
 
         this->setTitle("GD-PP Rankings");
@@ -149,6 +157,27 @@ namespace gdpp::ui {
         m_mainLayer->addChild(selfMenu);
 
         this->switchTab(m_tab);
+
+        if (m_selfAccountId > 0 && gdpp::net::SupabaseClient::isConfigured()) {
+            WeakRef<LeaderboardPopup> selfRef = this;
+            gdpp::net::SupabaseClient::checkModeratorStatus(
+                m_selfAccountId,
+                [selfRef](Result<bool> res) {
+                    auto self = selfRef.lock();
+                    if (!self || !self->getParent() || !res) return;
+                    bool isMod = res.unwrap();
+                    if (isMod && !self->m_isModerator) {
+                        self->m_isModerator = true;
+                        self->rebuildColumnHeaders();
+                        if (self->m_tab == Tab::Global && self->m_lastGlobal.has_value()) {
+                            self->populateGlobal(*self->m_lastGlobal);
+                        } else if (self->m_tab == Tab::Level && !self->m_lastLevel.empty()) {
+                            self->populateLevel(self->m_lastLevel);
+                        }
+                    }
+                }
+            );
+        }
         return true;
     }
 
@@ -170,17 +199,18 @@ namespace gdpp::ui {
             m_headerRow->addChild(lbl);
         };
 
+        const float modPad = m_isModerator ? 22.f : 0.f;
         if (m_tab == Tab::Global) {
             addCol("Rank", 8.f, 0.f);
             addCol("Player", 48.f, 0.f);
-            addCol("Total PP", scrollW - 68.f, 1.f);
-            addCol("Plays", scrollW - 8.f, 1.f);
+            addCol("Total PP", scrollW - 68.f - modPad, 1.f);
+            addCol("Plays", scrollW - 8.f - modPad, 1.f);
         } else {
             addCol("Rank", 8.f, 0.f);
             addCol("Player", 44.f, 0.f);
-            addCol("PP", scrollW - 130.f, 1.f);
-            addCol("Chokes", scrollW - 64.f, 1.f);
-            addCol("Miss / %", scrollW - 8.f, 1.f);
+            addCol("PP", scrollW - 130.f - modPad, 1.f);
+            addCol("Chokes", scrollW - 64.f - modPad, 1.f);
+            addCol("Miss / %", scrollW - 8.f - modPad, 1.f);
         }
     }
 
@@ -253,6 +283,7 @@ namespace gdpp::ui {
     }
 
     void LeaderboardPopup::populateGlobal(gdpp::net::GlobalLeaderboardResult const& data) {
+        m_lastGlobal = data;
         if (m_selfBarLabel && m_selfAccountId > 0) {
             if (data.selfEntry.has_value()) {
                 auto const& me = *data.selfEntry;
@@ -329,10 +360,11 @@ namespace gdpp::ui {
             nameBtn->setPosition({48.f, y});
             menu->addChild(nameBtn);
 
+            const float modPad = m_isModerator ? 22.f : 0.f;
             auto* ppLbl = CCLabelBMFont::create(fmt::format("{:.1f} PP", p.totalPP).c_str(), "goldFont.fnt");
             ppLbl->setScale(0.34f);
             ppLbl->setAnchorPoint({1.f, 0.5f});
-            ppLbl->setPosition({scrollW - 68.f, y});
+            ppLbl->setPosition({scrollW - 68.f - modPad, y});
             content->addChild(ppLbl, 2);
 
             std::string playsTxt = (p.playCount == 1)
@@ -341,15 +373,27 @@ namespace gdpp::ui {
             auto* playsLbl = CCLabelBMFont::create(playsTxt.c_str(), "chatFont.fnt");
             playsLbl->setScale(0.44f);
             playsLbl->setAnchorPoint({1.f, 0.5f});
-            playsLbl->setPosition({scrollW - 8.f, y});
+            playsLbl->setPosition({scrollW - 8.f - modPad, y});
             playsLbl->setColor({185, 198, 218});
             content->addChild(playsLbl, 2);
+
+            if (m_isModerator) {
+                auto* delSpr = ButtonSprite::create("X", 18, true, "bigFont.fnt", "GJ_button_06.png", 16.f, 0.30f);
+                delSpr->setScale(0.70f);
+                auto* delBtn = CCMenuItemSpriteExtra::create(
+                    delSpr, this, menu_selector(LeaderboardPopup::onDeleteRow)
+                );
+                delBtn->setTag(p.accountId);
+                delBtn->setPosition({scrollW - 13.f, y});
+                menu->addChild(delBtn);
+            }
         }
 
         m_scroll->moveToTop();
     }
 
     void LeaderboardPopup::populateLevel(std::vector<gdpp::core::PlayerPPScore> const& rows) {
+        m_lastLevel = rows;
         if (!m_scroll) return;
         auto* content = m_scroll->m_contentLayer;
         content->removeAllChildren();
@@ -407,10 +451,11 @@ namespace gdpp::ui {
             nameBtn->setPosition({44.f, y});
             menu->addChild(nameBtn);
 
+            const float modPad = m_isModerator ? 22.f : 0.f;
             auto* ppLbl = CCLabelBMFont::create(fmt::format("{:.1f} PP", s.earnedPP).c_str(), "goldFont.fnt");
             ppLbl->setScale(0.33f);
             ppLbl->setAnchorPoint({1.f, 0.5f});
-            ppLbl->setPosition({scrollW - 130.f, y});
+            ppLbl->setPosition({scrollW - 130.f - modPad, y});
             content->addChild(ppLbl, 2);
 
             auto* chokeLbl = CCLabelBMFont::create(
@@ -418,7 +463,7 @@ namespace gdpp::ui {
             );
             chokeLbl->setScale(0.42f);
             chokeLbl->setAnchorPoint({1.f, 0.5f});
-            chokeLbl->setPosition({scrollW - 64.f, y});
+            chokeLbl->setPosition({scrollW - 64.f - modPad, y});
             chokeLbl->setColor({145, 240, 175});
             content->addChild(chokeLbl, 2);
 
@@ -427,9 +472,20 @@ namespace gdpp::ui {
             );
             missLbl->setScale(0.42f);
             missLbl->setAnchorPoint({1.f, 0.5f});
-            missLbl->setPosition({scrollW - 8.f, y});
+            missLbl->setPosition({scrollW - 8.f - modPad, y});
             missLbl->setColor({210, 218, 230});
             content->addChild(missLbl, 2);
+
+            if (m_isModerator) {
+                auto* delSpr = ButtonSprite::create("X", 18, true, "bigFont.fnt", "GJ_button_06.png", 16.f, 0.30f);
+                delSpr->setScale(0.70f);
+                auto* delBtn = CCMenuItemSpriteExtra::create(
+                    delSpr, this, menu_selector(LeaderboardPopup::onDeleteRow)
+                );
+                delBtn->setTag(s.playerAccountId);
+                delBtn->setPosition({scrollW - 13.f, y});
+                menu->addChild(delBtn);
+            }
         }
 
         m_scroll->moveToTop();
@@ -464,6 +520,55 @@ namespace gdpp::ui {
             }
             PlayerProfilePopup::create(m_selfAccountId, std::move(name))->show();
         }
+    }
+
+    void LeaderboardPopup::onDeleteRow(CCObject* sender) {
+        if (!m_isModerator) return;
+        auto* node = typeinfo_cast<CCNode*>(sender);
+        if (!node) return;
+        const int32_t targetId = static_cast<int32_t>(node->getTag());
+        if (targetId <= 0) return;
+
+        const bool deleteAll = (m_tab == Tab::Global);
+        const int32_t levelId = deleteAll ? 0 : m_levelId;
+        std::string msg = deleteAll
+            ? fmt::format("Delete <cr>ALL scores & profile</c> for account {}?", targetId)
+            : fmt::format("Delete level {} score for account {}?", levelId, targetId);
+
+        WeakRef<LeaderboardPopup> selfRef = this;
+        geode::createQuickPopup(
+            "Moderator Delete",
+            msg,
+            "Cancel",
+            "Delete",
+            [selfRef, targetId, levelId, deleteAll](auto, bool confirmed) {
+                if (!confirmed) return;
+                if (auto self = selfRef.lock(); self && self->getParent() && self->m_statusLabel) {
+                    self->m_statusLabel->setString("Authenticating via Argon...");
+                }
+                gdpp::net::ArgonAuth::requestToken([selfRef, targetId, levelId, deleteAll](Result<std::string> tokRes) {
+                    if (!tokRes) {
+                        FLAlertLayer::create("Argon Auth Required", tokRes.unwrapErr(), "OK")->show();
+                        return;
+                    }
+                    gdpp::net::SupabaseClient::deleteScore(
+                        tokRes.unwrap(),
+                        targetId,
+                        levelId,
+                        deleteAll,
+                        [selfRef](Result<void> delRes) {
+                            if (!delRes) {
+                                FLAlertLayer::create("Delete Failed", delRes.unwrapErr(), "OK")->show();
+                                return;
+                            }
+                            if (auto self = selfRef.lock(); self && self->getParent()) {
+                                self->switchTab(self->m_tab);
+                            }
+                        }
+                    );
+                });
+            }
+        );
     }
 
 } // namespace gdpp::ui

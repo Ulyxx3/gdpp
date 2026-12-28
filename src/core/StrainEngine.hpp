@@ -10,9 +10,9 @@ namespace gdpp::core {
 
     struct StrainConfig {
         uint32_t numBuckets = 100;
-        double strainDecayBase = 0.14;     // Per-second exponential decay factor
+        double strainDecayBase = 0.06;     // Fast decay so forgiving clicks cannot snowball
         float humanSigmaMs = 18.0f;        // Std-dev (ms) for erf timing pass-probability kernel
-        float spamCpsThreshold = 9.0f;     // Local CPS threshold for spam-section tagging
+        float spamCpsThreshold = 999.0f;   // Disabled in gap-only mode (CPS kept informational)
         float chokeSigmaThreshold = 1.25f; // Std-devs above mean for choke-point tagging
         uint32_t maxChokePoints = 12;
         float sectionWeightExponent = 1.65f;

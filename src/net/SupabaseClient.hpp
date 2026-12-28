@@ -71,6 +71,19 @@ namespace gdpp::net {
             gdpp::core::ScoreSubmissionPayload const& payload,
             std::function<void(geode::Result<ScoreSubmissionResult>)> callback
         );
+
+        static void checkModeratorStatus(
+            int32_t accountId,
+            std::function<void(geode::Result<bool>)> callback
+        );
+
+        static void deleteScore(
+            std::string const& argonToken,
+            int32_t targetAccountId,
+            int32_t levelId,
+            bool deleteAll,
+            std::function<void(geode::Result<void>)> callback
+        );
     };
 
 } // namespace gdpp::net

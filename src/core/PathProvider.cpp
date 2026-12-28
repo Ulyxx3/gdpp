@@ -388,14 +388,14 @@ namespace gdpp::core {
 
                     bool usedInhuman = parent.inhumanUsed || !humanLegal;
 
-                    // Center-of-window preference: reward clearance from red hitboxes and discourage unnecessary micro-spam.
+                    // Center-of-window preference: reward clearance from red hitboxes and discourage frantic micro-taps.
                     float clearanceBonus = std::min(minClear, 45.f) * 0.18f;
                     float togglePenalty = 0.f;
                     if (toggled) {
                         if (minClear > 18.f) {
-                            togglePenalty = nextHold ? 3.5f : 1.0f;
+                            togglePenalty = nextHold ? 4.5f : 1.2f;
                         } else {
-                            togglePenalty = nextHold ? 1.2f : 0.4f;
+                            togglePenalty = nextHold ? 1.8f : 0.6f;
                         }
                     }
                     float inhumanPenalty = usedInhuman ? 120.f : 0.f;
@@ -531,6 +531,50 @@ namespace gdpp::core {
             result.confidence = "failed";
         }
         return result;
+    }
+
+    std::vector<TickInput> sanitizeTickInputs(std::vector<TickInput> inputs) {
+        if (inputs.empty()) {
+            return {};
+        }
+
+        std::stable_sort(inputs.begin(), inputs.end(), [](TickInput const& a, TickInput const& b) {
+            if (a.tick != b.tick) return a.tick < b.tick;
+            if (a.isPlayer2 != b.isPlayer2) return !a.isPlayer2 && b.isPlayer2;
+            // On the same tick, release before press so a tap-release pair orders cleanly.
+            return !a.isPress && b.isPress;
+        });
+
+        std::vector<TickInput> clean;
+        clean.reserve(inputs.size());
+        bool holdP1 = false;
+        bool holdP2 = false;
+
+        for (size_t i = 0; i < inputs.size();) {
+            const uint32_t t = inputs[i].tick;
+            const bool p2 = inputs[i].isPlayer2;
+            size_t j = i + 1;
+            bool hasPress = inputs[i].isPress;
+            bool hasRelease = !inputs[i].isPress;
+            while (j < inputs.size() && inputs[j].tick == t && inputs[j].isPlayer2 == p2) {
+                if (inputs[j].isPress) hasPress = true;
+                else hasRelease = true;
+                ++j;
+            }
+            // Drop zero-tick press+release cancel pairs on the same frame.
+            if (hasPress && hasRelease) {
+                i = j;
+                continue;
+            }
+            bool wantPress = hasPress;
+            bool& curHold = p2 ? holdP2 : holdP1;
+            if (wantPress != curHold) {
+                curHold = wantPress;
+                clean.push_back(TickInput{.tick = t, .isPress = wantPress, .isPlayer2 = p2});
+            }
+            i = j;
+        }
+        return clean;
     }
 
     std::string ReplayPathProvider::toGdrJson(

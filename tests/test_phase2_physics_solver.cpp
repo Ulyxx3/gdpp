@@ -340,5 +340,6 @@ GDPP_TEST(WindowAnalyzerMeasuresTightVsWideWindowsAndCps) {
         burst.push_back(TickInput{.tick = 30u + k * 24u, .isPress = false});
     }
     auto burstRes = analyzer.analyze(openLevel, burst);
-    EXPECT_TRUE(burstRes.peakCps >= 8.0f);
+    // 6 presses over a 0.5s span -> 6.0 CPS in the proper 1.0s presses-only sliding window (no doubling)
+    EXPECT_TRUE(burstRes.peakCps >= 6.0f && burstRes.peakCps <= 7.0f);
 }
