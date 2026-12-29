@@ -3,6 +3,7 @@
 #include "core/AnticipationPlanner.hpp"
 #include "core/LevelData.hpp"
 #include "core/PathProvider.hpp"
+#include "core/PathfinderTree.hpp"
 #include "core/PhysicsSim.hpp"
 #include "core/RouteHumanizer.hpp"
 #include "core/SessionManager.hpp"
@@ -579,4 +580,122 @@ GDPP_TEST(NoPermanentHoldRewardHackPrefersCleanTaps) {
     lingerCoast.idleHoldTicks = 60;
 
     EXPECT_TRUE(scoreAnticipatoryRollout(releaseNeutral) > scoreAnticipatoryRollout(lingerCoast));
+}
+
+GDPP_TEST(PathfinderTreeMonotonicBestRouteSurvivesRollbackAndVisitedClear) {
+    PathfinderTree tree;
+    uint32_t root = tree.addNode(0u, 0u, 0.f, 15.f, 0.f, PlayerMode::Cube, false, false, {}, 0.f);
+    uint32_t n1 = tree.addNode(
+        root, 120u, 155.f, 45.f, 2.f, PlayerMode::Cube, false, false,
+        {{.tick = 100u, .isPress = true}, {.tick = 112u, .isPress = false}}, 120.f
+    );
+    uint32_t n2 = tree.addNode(
+        n1, 300u, 388.f, 15.f, 0.f, PlayerMode::Cube, false, false,
+        {{.tick = 240u, .isPress = true}, {.tick = 252u, .isPress = false}}, 300.f
+    );
+
+    auto reconstructed = tree.reconstructInputs(n2);
+    EXPECT_EQ(reconstructed.size(), 4u);
+    EXPECT_EQ(reconstructed[0].tick, 100u);
+    EXPECT_EQ(reconstructed[3].tick, 252u);
+
+    std::vector<RoutePoint> deepLine = {
+        {.tick = 0u, .x = 0.f, .y = 15.f},
+        {.tick = 300u, .x = 388.f, .y = 15.f},
+        {.tick = 600u, .x = 778.f, .y = 48.f}
+    };
+    EXPECT_TRUE(tree.recordBestRoute(600u, 778.f, reconstructed, deepLine, false));
+    EXPECT_NEAR(tree.bestX(), 778.f, 0.01);
+    EXPECT_EQ(tree.bestRoutePoints().size(), 3u);
+
+    // Shorter rollback route must NEVER overwrite bestRoute!
+    std::vector<RoutePoint> shorterLine = {
+        {.tick = 0u, .x = 0.f, .y = 15.f},
+        {.tick = 220u, .x = 285.f, .y = 32.f}
+    };
+    EXPECT_FALSE(tree.recordBestRoute(220u, 285.f, {}, shorterLine, false));
+    EXPECT_NEAR(tree.bestX(), 778.f, 0.01);
+    EXPECT_EQ(tree.bestRoutePoints().size(), 3u);
+    EXPECT_EQ(tree.bestInputs().size(), 4u);
+
+    // Visited bucketing distinguishes tick/16 and clears only downstream of rollbackTick.
+    EXPECT_TRUE(tree.markVisitedIfNew(100u, 120.f, 15.f, 0.f, PlayerMode::Cube, false, false, 10.f));
+    EXPECT_FALSE(tree.markVisitedIfNew(104u, 122.f, 15.5f, 0.f, PlayerMode::Cube, false, false, 9.f));
+    EXPECT_TRUE(tree.markVisitedIfNew(160u, 122.f, 15.5f, 0.f, PlayerMode::Cube, false, false, 9.f));
+    EXPECT_TRUE(tree.markVisitedIfNew(320u, 410.f, 20.f, 0.f, PlayerMode::Cube, false, false, 50.f));
+
+    size_t cleared = tree.clearVisitedAfterTick(200u);
+    EXPECT_EQ(cleared, 1u);
+    // Downstream bucket (tick 320) is unblocked for re-exploration...
+    EXPECT_TRUE(tree.markVisitedIfNew(320u, 410.f, 20.f, 0.f, PlayerMode::Cube, false, false, 5.f));
+    // ...upstream bucket (tick 100) stays pruned...
+    EXPECT_FALSE(tree.markVisitedIfNew(102u, 121.f, 15.f, 0.f, PlayerMode::Cube, false, false, 8.f));
+    // ...and bestRoute remains completely untouched!
+    EXPECT_NEAR(tree.bestX(), 778.f, 0.01);
+    EXPECT_EQ(tree.bestRoutePoints().size(), 3u);
+
+    // Goal completion always wins over non-goal route.
+    EXPECT_TRUE(tree.recordBestRoute(780u, 920.f, reconstructed, deepLine, true));
+    EXPECT_TRUE(tree.bestReachedGoal());
+    EXPECT_FALSE(tree.recordBestRoute(900u, 1100.f, {}, shorterLine, false));
+    EXPECT_TRUE(tree.bestReachedGoal());
+}
+
+GDPP_TEST(PathfinderCommitOneThirdAndTriggerDivergenceClamp) {
+    // Normal 600-tick lookahead commits ~1/3 (200 ticks, clamped to maxCommitChunk=180).
+    EXPECT_EQ(PathfinderTree::computeCommitTick(100u, 700u, 12u, 180u), 280u);
+    // 360-tick lookahead commits exact 1/3 (120 ticks).
+    EXPECT_EQ(PathfinderTree::computeCommitTick(100u, 460u, 12u, 180u), 220u);
+    // Inside Move/Toggle trigger divergence zone, clamp locally to 28 ticks.
+    EXPECT_EQ(PathfinderTree::computeCommitTick(100u, 700u, 10u, 28u), 128u);
+    // Short survival never overshoots bestSurvivedTick.
+    EXPECT_EQ(PathfinderTree::computeCommitTick(100u, 106u, 12u, 180u), 106u);
+
+    ProgressiveRollback rb(ProgressiveRollback::Config{
+        .initialFailTicks = 48u,
+        .initialNumAwayTicks = 720u,
+        .maxNumAwayTicks = 7200u,
+        .quickDeathThresholdTicks = 18u,
+        .maxRollbacksBeforePause = 5u
+    });
+    rb.onProgress(600u);
+    EXPECT_EQ(rb.trueBestTick(), 600u);
+
+    auto p1 = rb.computeRollback(1u, 600u, 60u);
+    EXPECT_EQ(p1.kind, ProgressiveRollback::Kind::RollbackToTick);
+    EXPECT_EQ(p1.targetTick, 552u);
+    EXPECT_FALSE(p1.forceStartFastForward);
+
+    // Rate-limited on same render frame.
+    auto blocked = rb.computeRollback(1u, 552u, 5u);
+    EXPECT_EQ(blocked.kind, ProgressiveRollback::Kind::RateLimitedThisFrame);
+
+    // Two consecutive quick deaths escalate to 0% fast-forward fallback.
+    auto p2 = rb.computeRollback(2u, 600u, 8u);
+    EXPECT_EQ(p2.kind, ProgressiveRollback::Kind::RollbackToTick);
+    EXPECT_FALSE(p2.forceStartFastForward);
+    auto p3 = rb.computeRollback(3u, 600u, 6u);
+    EXPECT_EQ(p3.kind, ProgressiveRollback::Kind::RollbackToTick);
+    EXPECT_TRUE(p3.forceStartFastForward);
+
+    // Expanding fail window pushes further back on subsequent rollbacks.
+    EXPECT_TRUE(p3.failWindow > p1.failWindow);
+
+    // Progress resets fail window & rollback-since-progress counter.
+    rb.onProgress(700u);
+    EXPECT_EQ(rb.failWindowTicks(), 48u);
+
+    // Exhausting maxRollbacksBeforePause returns PauseForInspection (never quits!).
+    for (uint64_t f = 10u; f < 15u; ++f) {
+        auto pn = rb.computeRollback(f, 700u, 40u);
+        EXPECT_EQ(pn.kind, ProgressiveRollback::Kind::RollbackToTick);
+    }
+    auto stalled = rb.computeRollback(20u, 700u, 40u);
+    EXPECT_EQ(stalled.kind, ProgressiveRollback::Kind::PauseForInspection);
+    EXPECT_TRUE(rb.isStalled());
+
+    rb.resumeFromPause();
+    EXPECT_FALSE(rb.isStalled());
+    auto afterResume = rb.computeRollback(21u, 700u, 40u);
+    EXPECT_EQ(afterResume.kind, ProgressiveRollback::Kind::RollbackToTick);
 }

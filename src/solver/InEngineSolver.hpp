@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AnticipationPlanner.hpp"
+#include "core/PathfinderTree.hpp"
 #include "core/RouteHumanizer.hpp"
 #include "core/SessionManager.hpp"
 #include "core/Types.hpp"
@@ -19,7 +20,6 @@
 #include <deque>
 #include <functional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -29,8 +29,9 @@ namespace gdpp::solver {
         Idle,
         Init,
         FastForwardSeed,
-        RewindingFastForward, // Deterministic 0%->targetTick fast-forward for exact 2.2 triggers
+        RewindingFastForward, // Deterministic checkpoint/0%->targetTick fast-forward for exact 2.2 triggers
         Solving,
+        Paused,               // Non-destructive pause for inspection (NEVER kicks out of PlayLayer!)
         Pruning,
         CenteringWindows,
         FinalVerifyCapture,
@@ -43,7 +44,7 @@ namespace gdpp::solver {
         Max     = 2  // Full 13ms wall-clock budget per rendered frame
     };
 
-    /// @brief Visual trajectory arc produced by the `ShowTrajectory`-style ghost predictor.
+    /// @brief Visual trajectory arc produced by the Tier-1 ghost predictor.
     struct PredictedArc {
         std::vector<cocos2d::CCPoint> points;
         bool died = false;
@@ -61,13 +62,17 @@ namespace gdpp::solver {
         bool hasPortal = false;
     };
 
-    /// @brief Anticipatory `ShowTrajectory`-powered Route Solver & Exact Window Analyzer running
-    /// live inside `PlayLayer`. Combines:
-    ///   1. Exact GD 2.2 trigger rewind (`m_checkpointArray` + `PlayLayer::resetLevel()` +
-    ///      automatic 0% fast-forward fallback for exotic Spawn/Move trigger loops)
-    ///   2. Non-cascading strategy-queue backtracking (1 restore/frame, 7 distinct strategies/CP)
-    ///   3. Long-range safe corridor planning (450–900u ahead) + multi-step rollouts with
-    ///      escape-margin probes so the bot never paints itself into corners.
+    /// @brief Two-Tier `camila314/pathfinder`-inspired Route Solver & Exact Window Analyzer
+    /// running live inside `PlayLayer`. Combines:
+    ///   1. Persistent `PathfinderTree` with monotonic `bestRoute` (never disappears!)
+    ///   2. Tier-1 deep ghost rollouts (`480–840` ticks = `2.0–3.5s`) with zero side-effects
+    ///      on real `GameObject`s / `PlayLayer` (Safeguard #1) + `commit-1/3` rule
+    ///   3. Automatic Move/Toggle trigger divergence detector shrinking commit chunk (Safeguard #2)
+    ///   4. Rollback-safe visited-state bucketing with `clearVisitedAfterTick` (Safeguard #3)
+    ///   5. Tier-2 coarse trigger-safe `CheckpointObject` milestones + `PlayLayer::resetLevel()`
+    ///      restore + automatic 0% fast-forward fallback for exotic Spawn/Move loops
+    ///   6. Non-destructive `SolverStage::Paused` — NEVER kicks the user out of `PlayLayer`
+    ///      except on explicit Cancel, explicit Save Partial, or verified 100% completion.
     class InEngineSolver {
     public:
         using FinishCallback = std::function<void(bool completedScan, bool openEditor)>;
@@ -92,6 +97,7 @@ namespace gdpp::solver {
 
         void requestSavePartial();
         void requestCancel();
+        void togglePause();
         void cycleSpeedMode();
         void toggleHitboxes();
 
@@ -123,11 +129,20 @@ namespace gdpp::solver {
         [[nodiscard]] bool isRunning() const noexcept {
             return m_stage != SolverStage::Idle && m_stage != SolverStage::Done;
         }
+        [[nodiscard]] bool isPaused() const noexcept { return m_stage == SolverStage::Paused; }
         [[nodiscard]] bool showHitboxes() const noexcept { return m_showHitboxes; }
         [[nodiscard]] SolverSpeedMode speedMode() const noexcept { return m_speedMode; }
         [[nodiscard]] SolverStage stage() const noexcept { return m_stage; }
+        [[nodiscard]] double nodesPerSec() const noexcept;
+        [[nodiscard]] double ticksPerSec() const noexcept;
+        [[nodiscard]] size_t checkpointCount() const noexcept { return m_tier2Checkpoints.size(); }
+        [[nodiscard]] uint32_t totalBacktracks() const noexcept { return m_rollback.totalRollbacks(); }
+
         [[nodiscard]] std::vector<PredictedArc> const& lastPredictedArcs() const noexcept {
             return m_lastPredictedArcs;
+        }
+        [[nodiscard]] std::vector<cocos2d::CCPoint> const& bestRoutePoints() const noexcept {
+            return m_bestRouteRenderPoints;
         }
         [[nodiscard]] std::deque<cocos2d::CCPoint> const& recentClickMarkers() const noexcept {
             return m_recentClickMarkers;
@@ -148,10 +163,6 @@ namespace gdpp::solver {
             float y = 0.f;
             bool holdingP1 = false;
             bool holdingP2 = false;
-        };
-
-        struct StoredBacktrackData {
-            SavedCheckpoint cp;
             std::vector<gdpp::core::TickInput> prefixInputs;
         };
 
@@ -166,7 +177,7 @@ namespace gdpp::solver {
             bool isReleaseToNeutral = false;
             bool isTimedAction = false;
             uint32_t timingOffsetTicks = 0;
-            bool closedLoopCorridorSteer = false; // For Ship/Wave/Swing piecewise steering
+            bool closedLoopCorridorSteer = false; // Ship/Wave/Swing piecewise steering
             bool skipOrbs = false;
             float targetYBias = 0.f;
             uint32_t pressCount = 0;
@@ -188,17 +199,25 @@ namespace gdpp::solver {
             float nextOrbY = 0.f;
             bool nextOrbIsDash = false;
             bool hasUpcomingPortal = false;
-            bool hasPinchSoon = false;
+            bool inTriggerZone = false;
         };
 
         struct RolloutOutcome {
             PredictedArc arc;
             gdpp::core::AnticipatoryRolloutMetrics metrics;
+            std::vector<gdpp::core::RoutePoint> routePoints;
+            std::vector<gdpp::core::TickInput> fullTransitions;
+            uint32_t endTick = 0;
+            gdpp::core::PlayerMode endMode = gdpp::core::PlayerMode::Cube;
+            bool endHoldingP1 = false;
+            bool endHoldingP2 = false;
+            bool reachedLevelEnd = false;
         };
 
         void ensureGhostPlayers(PlayLayer* pl);
         void stepOneTick(PlayLayer* pl, std::function<void(float dt)> const& callOriginalUpdate);
         SavedCheckpoint captureCheckpoint(PlayLayer* pl, bool holdP1, bool holdP2);
+        void saveTier2CheckpointIfDue(PlayLayer* pl, uint32_t tick, bool inTriggerZone);
         void restoreCheckpoint(PlayLayer* pl, SavedCheckpoint const& cp);
         void syncHoldState(PlayLayer* pl, bool holdP1, bool holdP2);
         void setActivePlayback(std::vector<gdpp::core::TickInput> const& inputs, uint32_t startTick);
@@ -210,6 +229,7 @@ namespace gdpp::solver {
         [[nodiscard]] RolloutOutcome rolloutCandidate(
             PlayLayer* pl,
             CandidatePlan const& plan,
+            uint32_t startTick,
             uint32_t horizonTicks,
             float curCps
         );
@@ -217,14 +237,22 @@ namespace gdpp::solver {
             SensorInfo const& sensor,
             bool currentlyHolding,
             bool coastDied,
-            uint32_t coastDeathStep
+            uint32_t coastDeathStep,
+            uint32_t horizonTicks
         ) const;
-        void commitDecisionPlan(uint32_t currentTick, CandidatePlan const& plan, bool currentlyHolding);
-        bool tryBacktrack(PlayLayer* pl, uint32_t currentTick);
+        void commitDecisionPlan(
+            uint32_t currentTick,
+            CandidatePlan const& plan,
+            RolloutOutcome const& outcome,
+            bool currentlyHolding,
+            bool inTriggerZone
+        );
+        void updateBestRouteFromLive(PlayLayer* pl, uint32_t tick, float px);
+        bool tryRollback(PlayLayer* pl, uint32_t currentTick);
+        void enterPaused(std::string const& reason);
         void applyRecoveryStrategyToInputs(
             gdpp::core::RecoveryStrategy strategy,
-            uint32_t baseTick,
-            bool cpHoldingP1
+            uint32_t baseTick
         );
 
         void runInitStep(PlayLayer* pl);
@@ -248,6 +276,7 @@ namespace gdpp::solver {
         FinishCallback m_onFinish;
 
         SolverStage m_stage = SolverStage::Idle;
+        SolverStage m_pausedFromStage = SolverStage::Solving;
         SolverSpeedMode m_speedMode = SolverSpeedMode::Fast4x;
         bool m_showHitboxes = true;
         bool m_branchDied = false;
@@ -272,23 +301,31 @@ namespace gdpp::solver {
         std::vector<cocos2d::CCPoint> m_corridorGuidePoints;
         std::vector<CorridorPinchMarker> m_corridorPinches;
 
-        // Non-cascading strategy-queue backtracking
-        gdpp::core::BacktrackController m_btController;
-        std::unordered_map<uint32_t, StoredBacktrackData> m_btCheckpoints;
+        // Persistent PathfinderTree + Adaptive ProgressiveRollback + Tier-2 Milestones
+        gdpp::core::PathfinderTree m_pathTree;
+        gdpp::core::ProgressiveRollback m_rollback;
+        std::vector<SavedCheckpoint> m_tier2Checkpoints;
+        uint32_t m_activeNodeId = 0;
         uint64_t m_renderFrameIndex = 0;
         uint32_t m_lastRestoreTick = 0;
         uint32_t m_rewindTargetTick = 0;
+        uint32_t m_lastTier2SaveTick = 0;
+        bool m_hasSavedTier2 = false;
         uint32_t m_strategyBiasUntilTick = 0;
         float m_activeTargetYBias = 0.f;
         bool m_activeSkipOrbsBias = false;
         std::string m_activeBranchText;
 
-        // Stage 1 solving state
+        // Move/Toggle divergence detector (Safeguard #2)
+        uint32_t m_predictedSafeUntilTick = 0;
+        uint32_t m_triggerDivergenceUntilTick = 0;
+
+        // Stage 1 solving state & monotonic best-route render cache
         std::vector<gdpp::core::TickInput> m_liveInputs;
+        std::vector<gdpp::core::RoutePoint> m_liveRoutePoints;
+        std::vector<cocos2d::CCPoint> m_bestRouteRenderPoints;
         uint32_t m_nextDecisionTick = 0;
-        float m_bestX = 0.f;
         float m_levelLengthX = 1.f;
-        std::vector<gdpp::core::TickInput> m_bestInputs;
         std::string m_currentDecisionText = "INIT";
         std::string m_lastLookaheadText = "LA: --";
         std::vector<PredictedArc> m_lastPredictedArcs;
@@ -327,6 +364,8 @@ namespace gdpp::solver {
         std::unordered_set<uintptr_t> m_capturedObjects;
 
         // Telemetry
+        uint64_t m_totalNodesEvaluated = 0;
+        uint64_t m_totalTicksStepped = 0;
         std::chrono::steady_clock::time_point m_startTime;
         std::chrono::steady_clock::time_point m_lastOverlayUpdate;
     };

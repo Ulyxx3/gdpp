@@ -654,6 +654,20 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
                     }
                 }
             }
+
+            // Bold bright green persistent best-route polyline (strictly monotonic — NEVER disappears on rollback!)
+            auto const& bestPts = m_fields->m_solver->bestRoutePoints();
+            if (bestPts.size() >= 2) {
+                for (size_t i = 1; i < bestPts.size(); ++i) {
+                    trajNode->drawSegment(
+                        bestPts[i - 1],
+                        bestPts[i],
+                        1.65f,
+                        {0.12f, 1.0f, 0.42f, 0.98f}
+                    );
+                }
+            }
+
             for (auto const& pt : m_fields->m_solver->recentClickMarkers()) {
                 trajNode->drawDot(pt, 3.2f, {1.0f, 0.90f, 0.18f, 0.92f});
             }
@@ -795,6 +809,11 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             WeakRef<GDPPSafeNoclipPlayLayer> selfRef = this;
             auto* overlay = gdpp::solver::ScanOverlayLayer::create(
                 winSize,
+                [selfRef]() {
+                    if (auto self = selfRef.lock(); self && self->m_fields->m_solver) {
+                        self->m_fields->m_solver->togglePause();
+                    }
+                },
                 [selfRef]() {
                     if (auto self = selfRef.lock(); self && self->m_fields->m_solver) {
                         self->m_fields->m_solver->cycleSpeedMode();
