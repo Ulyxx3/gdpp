@@ -1,0 +1,180 @@
+#include "TestFramework.hpp"
+
+#include "core/LevelData.hpp"
+#include "core/PathProvider.hpp"
+#include "core/PhysicsSim.hpp"
+#include "core/RouteHumanizer.hpp"
+#include "core/SessionManager.hpp"
+#include "core/TrajectoryPreview.hpp"
+
+#include <cmath>
+#include <vector>
+
+using namespace gdpp::core;
+
+namespace {
+    LevelData makeSingleSpikeLevel() {
+        LevelData lvl;
+        lvl.header.startMode = PlayerMode::Cube;
+        lvl.header.startSpeedMult = 1.0f;
+        // Single standard spike at x = 300
+        lvl.addObject(LevelObject{.id = 8, .x = 300.f, .y = 15.f}, true);
+        lvl.levelEndX = 520.f;
+        lvl.finalize();
+        return lvl;
+    }
+} // namespace
+
+GDPP_TEST(HumanRouteScorePrefersCleanCenteredLowClickPath) {
+    float cleanScore = computeHumanRouteScore(
+        /*progressX=*/1200.f,
+        /*minClearance=*/28.f,
+        /*totalClicks=*/4u,
+        /*microTapCount=*/0u,
+        /*localCps=*/3.5f
+    );
+    float spamScore = computeHumanRouteScore(
+        /*progressX=*/1200.f,
+        /*minClearance=*/4.f,
+        /*totalClicks=*/18u,
+        /*microTapCount=*/5u,
+        /*localCps=*/15.f
+    );
+    EXPECT_TRUE(cleanScore > spamScore + 500.f);
+}
+
+GDPP_TEST(PruneRedundantInputsRemovesJunkAndChatter) {
+    // Synthetic verifier: player must hold around [100, 120]; any other clicks are pure junk.
+    SurvivalCheckFn survives = [](std::vector<TickInput> const& candidate, uint32_t /*fromTick*/) {
+        bool holdingAt110 = false;
+        for (auto const& inp : candidate) {
+            if (inp.tick > 110u) break;
+            holdingAt110 = inp.isPress;
+        }
+        return holdingAt110;
+    };
+
+    std::vector<TickInput> noisy = {
+        {.tick = 10, .isPress = true, .isPlayer2 = false},
+        {.tick = 18, .isPress = false, .isPlayer2 = false},
+        {.tick = 100, .isPress = true, .isPlayer2 = false},
+        {.tick = 108, .isPress = false, .isPlayer2 = false}, // 3-tick micro-chatter gap
+        {.tick = 111, .isPress = true, .isPlayer2 = false},
+        {.tick = 128, .isPress = false, .isPlayer2 = false},
+        {.tick = 200, .isPress = true, .isPlayer2 = false},
+        {.tick = 212, .isPress = false, .isPlayer2 = false},
+    };
+
+    auto pruned = pruneRedundantInputs(noisy, survives);
+    EXPECT_TRUE(survives(pruned, 0u));
+    // Junk clicks at 10-18, 200-212 and chatter 108-111 should all vanish -> only [100, 128] remains
+    EXPECT_EQ(pruned.size(), 2u);
+    EXPECT_EQ(pruned[0].tick, 100u);
+    EXPECT_TRUE(pruned[0].isPress);
+    EXPECT_EQ(pruned[1].tick, 128u);
+    EXPECT_FALSE(pruned[1].isPress);
+}
+
+GDPP_TEST(CenterInputWindowsShiftsOffCenterClickToSafeCenter) {
+    // Safe window for the press at index 0 is [90, 110] (21 ticks wide); release is fixed at 140.
+    // Start intentionally off-center at tick 92 (early=2, late=18) -> should shift toward ~100!
+    SurvivalCheckFn survives = [](std::vector<TickInput> const& candidate, uint32_t /*fromTick*/) {
+        if (candidate.empty()) return false;
+        const uint32_t pressTick = candidate[0].tick;
+        return pressTick >= 90u && pressTick <= 110u;
+    };
+
+    std::vector<TickInput> inputs = {
+        {.tick = 92, .isPress = true, .isPlayer2 = false},
+        {.tick = 140, .isPress = false, .isPlayer2 = false}
+    };
+    auto res = centerInputWindows(inputs, {}, survives, 32);
+    EXPECT_EQ(res.inputs.size(), 2u);
+    EXPECT_EQ(res.actions.size(), 2u);
+    // Centered press tick should be ~100 (within 1 tick due to integer rounding)
+    EXPECT_TRUE(res.inputs[0].tick >= 99u && res.inputs[0].tick <= 101u);
+    EXPECT_TRUE(res.actions[0].windowTicks >= 19u && res.actions[0].windowTicks <= 23u);
+    EXPECT_NEAR(res.actions[0].windowMs, res.actions[0].windowTicks * (1000.0 / PHYSICS_TPS), 0.1);
+}
+
+GDPP_TEST(TrajectoryPreviewDetectsCleanJumpAndCrashWhenDeleted) {
+    auto lvl = makeSingleSpikeLevel();
+    // At 1x speed (311.58 u/s), x=300 is reached around tick 231. Jumping at tick 185 clears cleanly.
+    std::vector<TickInput> cleanInputs = {
+        {.tick = 185, .isPress = true, .isPlayer2 = false},
+        {.tick = 205, .isPress = false, .isPlayer2 = false}
+    };
+
+    auto snap = buildVisualSnapshotFromLevelData(lvl, cleanInputs, 1001, 1, 500u);
+    EXPECT_TRUE(!snap.hitboxes.empty());
+    EXPECT_TRUE(!snap.trajectory.empty());
+
+    auto cleanPreview = simulatePreviewFromEdit(lvl, &snap, cleanInputs, 0u, 500u);
+    EXPECT_FALSE(cleanPreview.died);
+    EXPECT_TRUE(!cleanPreview.samples.empty());
+    EXPECT_TRUE(cleanPreview.samples.back().x >= lvl.levelEndX - 5.f);
+
+    // Removing the jump should cause death on the spike near x = 300!
+    std::vector<TickInput> emptyInputs;
+    auto crashPreview = simulatePreviewFromEdit(lvl, &snap, emptyInputs, 100u, 500u);
+    EXPECT_TRUE(crashPreview.died);
+    EXPECT_TRUE(crashPreview.deathX > 250.f && crashPreview.deathX < 340.f);
+    EXPECT_TRUE(crashPreview.deathTick > 100u);
+}
+
+GDPP_TEST(SessionManagerInEngineScanAndSnapshotLifecycle) {
+    SessionManager mgr;
+    InEngineScanRequest req;
+    req.levelId = 4242;
+    req.levelVersion = 2;
+    req.levelName = "TestScan";
+    req.starsCount = 10;
+    req.analyzeOnly = false;
+    req.startFromTick = 120;
+    req.seedInputs = {{.tick = 40, .isPress = true}, {.tick = 60, .isPress = false}};
+    req.openEditorOnFinish = true;
+
+    mgr.armForInEngineScan(req);
+    EXPECT_TRUE(mgr.isArmedForLevel(4242));
+    mgr.beginSession(4242, 2);
+    EXPECT_TRUE(mgr.isActive());
+    EXPECT_TRUE(mgr.isInEngineScanning());
+    EXPECT_TRUE(mgr.isSafeModeEnforced());
+    EXPECT_FALSE(mgr.state().isRated);
+    EXPECT_FALSE(mgr.state().integrity.isRanked);
+    EXPECT_EQ(mgr.inEngineRequest().startFromTick, 120u);
+    EXPECT_EQ(mgr.inEngineRequest().seedInputs.size(), 2u);
+    EXPECT_TRUE(mgr.inEngineRequest().openEditorOnFinish);
+
+    LevelVisualSnapshot snap;
+    snap.levelId = 4242;
+    snap.levelVersion = 2;
+    snap.levelEndX = 1000.f;
+    snap.trajectory.push_back(TrajectorySample{.tick = 10, .x = 12.f, .y = 15.f});
+    mgr.cacheVisualSnapshot(snap);
+    auto fetched = mgr.getCachedVisualSnapshot(4242, 2);
+    EXPECT_TRUE(fetched.has_value());
+    EXPECT_EQ(fetched->trajectory.size(), 1u);
+
+    mgr.setPendingPostScanAction(4242, true);
+    auto wrong = mgr.consumePendingPostScanAction(9999);
+    EXPECT_FALSE(wrong.has_value());
+    auto right = mgr.consumePendingPostScanAction(4242);
+    EXPECT_TRUE(right.has_value());
+    EXPECT_TRUE(right->openEditor);
+    EXPECT_FALSE(mgr.consumePendingPostScanAction(4242).has_value());
+
+    // Autoplay startFromTick persistence
+    mgr.armForAutoplay(4242, 2, "TestScan", req.seedInputs, 240u);
+    mgr.beginSession(4242, 2);
+    EXPECT_TRUE(mgr.isAutoplay());
+    EXPECT_EQ(mgr.autoplayStartTick(), 240u);
+    mgr.endSession();
+    EXPECT_EQ(mgr.autoplayStartTick(), 0u);
+}
+
+GDPP_TEST(SchemaVersionBumpedTo4) {
+    LevelDifficultyProfile p;
+    EXPECT_EQ(p.schemaVersion, 4u);
+    EXPECT_EQ(PROFILE_SCHEMA_VERSION, 4u);
+}

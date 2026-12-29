@@ -62,8 +62,11 @@ if (GDPP_BUILD_MOD)
         src/hooks/MenuHook.cpp
         src/net/ArgonAuth.cpp
         src/net/SupabaseClient.cpp
+        src/solver/InEngineSolver.cpp
+        src/solver/ScanOverlayLayer.cpp
         src/ui/DifficultyGraphNode.cpp
         src/ui/LevelAnalysisPopup.cpp
+        src/ui/TrajectoryCanvasNode.cpp
         src/ui/ClickEditorPopup.cpp
         src/ui/PPHudLayer.cpp
         src/ui/RunResultsPopup.cpp
@@ -100,6 +103,7 @@ if (GDPP_BUILD_TESTS)
         tests/test_phase3_strain.cpp
         tests/test_phase4_pp.cpp
         tests/test_phase5_ranking.cpp
+        tests/test_phase6_in_engine_pipeline.cpp
     )
     target_include_directories(gdpp_tests PRIVATE src tests)
     target_link_libraries(gdpp_tests PRIVATE gdpp_core)

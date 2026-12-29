@@ -21,7 +21,8 @@ namespace gdpp::ui {
             std::string levelName,
             ActionCallback onRetry,
             ActionCallback onExitLevel,
-            ActionCallback onWatchRecorded = nullptr
+            ActionCallback onWatchRecorded = nullptr,
+            ActionCallback onEditRoute = nullptr
         );
 
     protected:
@@ -31,12 +32,14 @@ namespace gdpp::ui {
             std::string levelName,
             ActionCallback onRetry,
             ActionCallback onExitLevel,
-            ActionCallback onWatchRecorded
+            ActionCallback onWatchRecorded,
+            ActionCallback onEditRoute
         );
 
         void onExit() override;
         void onRetryPressed(cocos2d::CCObject* sender);
         void onSubmitPressed(cocos2d::CCObject* sender);
+        void onEditRoutePressed(cocos2d::CCObject* sender);
         void onExitLevelPressed(cocos2d::CCObject* sender);
 
     private:
@@ -46,6 +49,7 @@ namespace gdpp::ui {
         ActionCallback m_onRetry;
         ActionCallback m_onExitLevel;
         ActionCallback m_onWatchRecorded;
+        ActionCallback m_onEditRoute;
         bool m_actionTaken = false;
         bool m_submitting = false;
     };

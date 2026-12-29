@@ -17,7 +17,8 @@ namespace gdpp::ui {
         std::string levelName,
         ActionCallback onRetry,
         ActionCallback onExitLevel,
-        ActionCallback onWatchRecorded
+        ActionCallback onWatchRecorded,
+        ActionCallback onEditRoute
     ) {
         auto* ret = new RunResultsPopup();
         if (ret && ret->init(
@@ -26,7 +27,8 @@ namespace gdpp::ui {
                 std::move(levelName),
                 std::move(onRetry),
                 std::move(onExitLevel),
-                std::move(onWatchRecorded))) {
+                std::move(onWatchRecorded),
+                std::move(onEditRoute))) {
             ret->autorelease();
             return ret;
         }
@@ -40,7 +42,8 @@ namespace gdpp::ui {
         std::string levelName,
         ActionCallback onRetry,
         ActionCallback onExitLevel,
-        ActionCallback onWatchRecorded
+        ActionCallback onWatchRecorded,
+        ActionCallback onEditRoute
     ) {
         if (!Popup::init(384.f, 256.f)) {
             return false;
@@ -51,6 +54,7 @@ namespace gdpp::ui {
         m_onRetry = std::move(onRetry);
         m_onExitLevel = std::move(onExitLevel);
         m_onWatchRecorded = std::move(onWatchRecorded);
+        m_onEditRoute = std::move(onEditRoute);
 
         this->setTitle(fmt::format("GD-PP Safe Mode: {}", m_levelName.empty() ? "Results" : m_levelName));
 
@@ -158,31 +162,39 @@ namespace gdpp::ui {
         m_submitStatusLabel->setPosition({size.width * 0.5f, 41.f});
         m_mainLayer->addChild(m_submitStatusLabel);
 
-        // Action buttons
+        // Action buttons (RowLayout for clean spacing with optional Edit Route button)
         auto* btnMenu = CCMenu::create();
-        btnMenu->setPosition({size.width * 0.5f, 26.f});
+        btnMenu->setContentSize({size.width - 28.f, 26.f});
+        btnMenu->setPosition({size.width * 0.5f, 24.f});
+        btnMenu->setLayout(
+            RowLayout::create()
+                ->setGap(8.f)
+                ->setAutoScale(true)
+                ->setAxisAlignment(AxisAlignment::Center)
+        );
 
-        auto* retrySpr = ButtonSprite::create("Retry", 80, true, "bigFont.fnt", "GJ_button_01.png", 26.f, 0.45f);
-        auto* retryBtn = CCMenuItemSpriteExtra::create(retrySpr, this, menu_selector(RunResultsPopup::onRetryPressed));
-        retryBtn->setPosition({-110.f, 0.f});
-        btnMenu->addChild(retryBtn);
+        auto* retrySpr = ButtonSprite::create("Retry", 74, true, "bigFont.fnt", "GJ_button_01.png", 24.f, 0.40f);
+        btnMenu->addChild(CCMenuItemSpriteExtra::create(retrySpr, this, menu_selector(RunResultsPopup::onRetryPressed)));
 
         const bool canSubmit = !isAutoplay && !isRecordBot && m_state.isRated && m_state.integrity.isRanked;
         const char* midLabel = isRecordBot ? "Watch Bot" : "Submit Score";
         const char* midTex = isRecordBot ? "GJ_button_01.png" : (canSubmit ? "GJ_button_05.png" : "GJ_button_06.png");
-        auto* submitSpr = ButtonSprite::create(midLabel, 104, true, "bigFont.fnt", midTex, 26.f, 0.40f);
+        auto* submitSpr = ButtonSprite::create(midLabel, 96, true, "bigFont.fnt", midTex, 24.f, 0.36f);
         auto* submitBtn = CCMenuItemSpriteExtra::create(submitSpr, this, menu_selector(RunResultsPopup::onSubmitPressed));
-        submitBtn->setPosition({0.f, 0.f});
         if (!isRecordBot && !canSubmit) {
             submitBtn->setOpacity(150);
         }
         btnMenu->addChild(submitBtn);
 
-        auto* exitSpr = ButtonSprite::create("Exit", 80, true, "bigFont.fnt", "GJ_button_04.png", 26.f, 0.45f);
-        auto* exitBtn = CCMenuItemSpriteExtra::create(exitSpr, this, menu_selector(RunResultsPopup::onExitLevelPressed));
-        exitBtn->setPosition({110.f, 0.f});
-        btnMenu->addChild(exitBtn);
+        if ((isAutoplay || isRecordBot) && m_onEditRoute) {
+            auto* editSpr = ButtonSprite::create("Edit Route", 84, true, "bigFont.fnt", "GJ_button_05.png", 24.f, 0.36f);
+            btnMenu->addChild(CCMenuItemSpriteExtra::create(editSpr, this, menu_selector(RunResultsPopup::onEditRoutePressed)));
+        }
 
+        auto* exitSpr = ButtonSprite::create("Exit", 70, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.40f);
+        btnMenu->addChild(CCMenuItemSpriteExtra::create(exitSpr, this, menu_selector(RunResultsPopup::onExitLevelPressed)));
+
+        btnMenu->updateLayout();
         m_mainLayer->addChild(btnMenu);
         return true;
     }
@@ -339,6 +351,16 @@ namespace gdpp::ui {
                 }
             );
         });
+    }
+
+    void RunResultsPopup::onEditRoutePressed(CCObject* sender) {
+        if (m_actionTaken) return;
+        m_actionTaken = true;
+        auto cb = m_onEditRoute;
+        this->onClose(sender);
+        if (cb) {
+            cb();
+        }
     }
 
     void RunResultsPopup::onExitLevelPressed(CCObject* sender) {

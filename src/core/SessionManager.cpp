@@ -37,7 +37,8 @@ namespace gdpp::core {
         int32_t levelId,
         int32_t levelVersion,
         std::string levelName,
-        std::vector<TickInput> replayInputs
+        std::vector<TickInput> replayInputs,
+        uint32_t startFromTick
     ) {
         m_armed = true;
         m_armedMode = SessionMode::Autoplay;
@@ -46,6 +47,7 @@ namespace gdpp::core {
         m_armedStarsCount = 0;
         m_hasArmedStars = true;
         m_armedAutoplayInputs = sanitizeTickInputs(std::move(replayInputs));
+        m_armedAutoplayStartTick = startFromTick;
         m_levelName = std::move(levelName);
     }
 
@@ -62,7 +64,22 @@ namespace gdpp::core {
         m_armedStarsCount = starsCount;
         m_hasArmedStars = true;
         m_armedAutoplayInputs.clear();
+        m_armedAutoplayStartTick = 0;
         m_levelName = std::move(levelName);
+    }
+
+    void SessionManager::armForInEngineScan(InEngineScanRequest req) {
+        req.seedInputs = sanitizeTickInputs(std::move(req.seedInputs));
+        m_armed = true;
+        m_armedMode = req.analyzeOnly ? SessionMode::InEngineAnalyze : SessionMode::InEngineScan;
+        m_armedLevelId = req.levelId;
+        m_armedLevelVersion = req.levelVersion;
+        m_armedStarsCount = req.starsCount;
+        m_hasArmedStars = true;
+        m_armedAutoplayInputs.clear();
+        m_armedAutoplayStartTick = 0;
+        m_levelName = req.levelName;
+        m_armedScanRequest = std::move(req);
     }
 
     void SessionManager::disarm() {
@@ -73,6 +90,8 @@ namespace gdpp::core {
         m_armedStarsCount = 0;
         m_hasArmedStars = false;
         m_armedAutoplayInputs.clear();
+        m_armedAutoplayStartTick = 0;
+        m_armedScanRequest = InEngineScanRequest{};
     }
 
     bool SessionManager::isArmedForLevel(int32_t levelId) const noexcept {
@@ -97,6 +116,45 @@ namespace gdpp::core {
         return it->second;
     }
 
+    void SessionManager::cacheVisualSnapshot(LevelVisualSnapshot snapshot) {
+        const uint64_t key = profileCacheKey(snapshot.levelId, snapshot.levelVersion);
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        m_snapshotCache[key] = std::move(snapshot);
+    }
+
+    std::optional<LevelVisualSnapshot> SessionManager::getCachedVisualSnapshot(
+        int32_t levelId,
+        int32_t levelVersion
+    ) const {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        auto it = m_snapshotCache.find(profileCacheKey(levelId, levelVersion));
+        if (it == m_snapshotCache.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    void SessionManager::setPendingPostScanAction(int32_t levelId, bool openEditor) {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        m_pendingPostScan = PendingPostScanAction{
+            .levelId = levelId,
+            .openEditor = openEditor
+        };
+    }
+
+    std::optional<PendingPostScanAction> SessionManager::consumePendingPostScanAction(int32_t levelId) {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        if (!m_pendingPostScan.has_value()) {
+            return std::nullopt;
+        }
+        if (levelId > 0 && m_pendingPostScan->levelId != levelId) {
+            return std::nullopt;
+        }
+        auto out = *m_pendingPostScan;
+        m_pendingPostScan.reset();
+        return out;
+    }
+
     void SessionManager::beginSession(
         int32_t levelId,
         int32_t levelVersion,
@@ -104,18 +162,25 @@ namespace gdpp::core {
         std::optional<int32_t> starsCountOverride
     ) {
         const SessionMode launchMode = (m_armed &&
-                (m_armedMode == SessionMode::Autoplay || m_armedMode == SessionMode::RecordBot))
+                (m_armedMode == SessionMode::Autoplay ||
+                 m_armedMode == SessionMode::RecordBot ||
+                 m_armedMode == SessionMode::InEngineScan ||
+                 m_armedMode == SessionMode::InEngineAnalyze))
             ? m_armedMode
             : SessionMode::SafeNoclipPP;
         const bool hadArmedStars = m_hasArmedStars;
         const int32_t armedStars = m_armedStarsCount;
         std::vector<TickInput> autoplayInputs = std::move(m_armedAutoplayInputs);
+        const uint32_t autoplayStart = m_armedAutoplayStartTick;
+        m_activeScanRequest = std::move(m_armedScanRequest);
+        m_armedScanRequest = InEngineScanRequest{};
 
         m_armed = false;
         m_armedMode = SessionMode::None;
         m_hasArmedStars = false;
         m_armedStarsCount = 0;
         m_armedAutoplayInputs.clear();
+        m_armedAutoplayStartTick = 0;
 
         if (profile.has_value()) {
             m_profile = std::move(profile);
@@ -126,6 +191,7 @@ namespace gdpp::core {
         m_autoplayInputs = (launchMode == SessionMode::Autoplay)
             ? sanitizeTickInputs(std::move(autoplayInputs))
             : std::vector<TickInput>{};
+        m_autoplayStartTick = (launchMode == SessionMode::Autoplay) ? autoplayStart : 0u;
         m_autoplayCursor = 0;
         m_recordedInputs.clear();
 
@@ -133,11 +199,13 @@ namespace gdpp::core {
         m_state.mode = launchMode;
         m_state.levelId = levelId;
         m_state.levelVersion = levelVersion;
+        const bool isScanMode = (launchMode == SessionMode::InEngineScan ||
+                                 launchMode == SessionMode::InEngineAnalyze);
         if (launchMode == SessionMode::Autoplay) {
             m_state.starsCount = 0;
             m_state.isRated = false;
-        } else if (launchMode == SessionMode::RecordBot) {
-            // Preserve starsCount for re-analyzing the recorded replay, while marking run non-ranked.
+        } else if (launchMode == SessionMode::RecordBot || isScanMode) {
+            // Preserve starsCount for re-analyzing/caching, while keeping run strictly non-ranked.
             m_state.starsCount = starsCountOverride.has_value() ? *starsCountOverride : (hadArmedStars ? armedStars : 0);
             m_state.isRated = false;
         } else if (starsCountOverride.has_value()) {
@@ -155,12 +223,14 @@ namespace gdpp::core {
         m_state.autoplayHolding = false;
         m_state.recordedInputCount = 0;
 
-        const bool isBotMode = (launchMode == SessionMode::Autoplay || launchMode == SessionMode::RecordBot);
+        const bool isBotOrScanMode = (launchMode == SessionMode::Autoplay ||
+                                      launchMode == SessionMode::RecordBot ||
+                                      isScanMode);
         m_ppEngine.loadProfile(m_profile);
         if (m_profile.has_value()) {
-            m_state.maxPossiblePP = isBotMode ? 0.f : m_profile->maxPP;
+            m_state.maxPossiblePP = isBotOrScanMode ? 0.f : m_profile->maxPP;
             m_ppEngine.syncToState(m_state);
-            if (isBotMode) {
+            if (isBotOrScanMode) {
                 m_state.maxPossiblePP = 0.f;
             }
         }
@@ -169,6 +239,8 @@ namespace gdpp::core {
             m_state.integrity.addViolation("Autoplay");
         } else if (launchMode == SessionMode::RecordBot) {
             m_state.integrity.addViolation("RecordBot");
+        } else if (isScanMode) {
+            m_state.integrity.addViolation("InEngineScan");
         } else if (!m_state.isRated) {
             m_state.integrity.addViolation("UnratedLevel");
         }
@@ -277,6 +349,14 @@ namespace gdpp::core {
             }
             if (!hasRec) m_state.integrity.addViolation("RecordBot");
             m_state.recordedInputCount = static_cast<uint32_t>(m_recordedInputs.size());
+        } else if (m_state.mode == SessionMode::InEngineScan ||
+                   m_state.mode == SessionMode::InEngineAnalyze) {
+            m_state.maxPossiblePP = 0.f;
+            bool hasScan = false;
+            for (auto const& v : m_state.integrity.violations) {
+                if (v == "InEngineScan") { hasScan = true; break; }
+            }
+            if (!hasScan) m_state.integrity.addViolation("InEngineScan");
         } else if (!m_state.isRated) {
             bool hasUnrated = false;
             for (auto const& v : m_state.integrity.violations) {
@@ -482,7 +562,11 @@ namespace gdpp::core {
         m_armedStarsCount = 0;
         m_hasArmedStars = false;
         m_armedAutoplayInputs.clear();
+        m_armedAutoplayStartTick = 0;
+        m_armedScanRequest = InEngineScanRequest{};
+        m_activeScanRequest = InEngineScanRequest{};
         m_autoplayInputs.clear();
+        m_autoplayStartTick = 0;
         m_autoplayCursor = 0;
         m_recordedInputs.clear();
         m_levelName.clear();

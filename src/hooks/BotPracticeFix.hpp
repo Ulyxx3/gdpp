@@ -24,7 +24,10 @@ namespace gdpp::hooks {
             m_player1CollisionBlock = playLayer->m_player1CollisionBlock;
             m_player2CollisionBlock = playLayer->m_player2CollisionBlock;
             m_extraDelta = playLayer->m_extraDelta;
+            m_unk32d0 = playLayer->m_unk32d0;
+            m_unk32ec = playLayer->m_unk32ec;
             m_currentStep = playLayer->m_currentStep;
+            m_unk3380 = playLayer->m_unk3380;
 
 #ifndef GEODE_IS_ANDROID
             auto const& srcPhysics = playLayer->m_gameState.m_gameObjectPhysics;
@@ -42,7 +45,10 @@ namespace gdpp::hooks {
             playLayer->m_player1CollisionBlock = m_player1CollisionBlock;
             playLayer->m_player2CollisionBlock = m_player2CollisionBlock;
             playLayer->m_extraDelta = m_extraDelta;
+            playLayer->m_unk32d0 = m_unk32d0;
+            playLayer->m_unk32ec = m_unk32ec;
             playLayer->m_currentStep = m_currentStep;
+            playLayer->m_unk3380 = m_unk3380;
 
 #ifndef GEODE_IS_ANDROID
             auto& dstPhysics = playLayer->m_gameState.m_gameObjectPhysics;
@@ -59,7 +65,10 @@ namespace gdpp::hooks {
         GameObject* m_player1CollisionBlock = nullptr;
         GameObject* m_player2CollisionBlock = nullptr;
         double m_extraDelta = 0.0;
+        int m_unk32d0 = 0;
+        int m_unk32ec = 0;
         int m_currentStep = 0;
+        float m_unk3380 = 0.f;
 
 #ifndef GEODE_IS_ANDROID
         struct RawGameObjectPhysics {
@@ -383,8 +392,19 @@ namespace gdpp::hooks {
     public:
         BotCheckpointData() = default;
 
-        BotCheckpointData(PlayerObject* p1, PlayerObject* p2, PlayLayer* pl)
-            : m_p1(p1), m_p2(p2), m_hasP2(p2 != nullptr), m_pl(pl) {}
+        BotCheckpointData(
+            PlayerObject* p1,
+            PlayerObject* p2,
+            PlayLayer* pl,
+            bool holdP1 = false,
+            bool holdP2 = false
+        )
+            : m_p1(p1)
+            , m_p2(p2)
+            , m_hasP2(p2 != nullptr)
+            , m_holdingP1(holdP1)
+            , m_holdingP2(holdP2)
+            , m_pl(pl) {}
 
         void apply(PlayerObject* p1, PlayerObject* p2, PlayLayer* pl) const {
             m_pl.apply(pl);
@@ -394,10 +414,15 @@ namespace gdpp::hooks {
             }
         }
 
+        [[nodiscard]] bool holdingP1() const noexcept { return m_holdingP1; }
+        [[nodiscard]] bool holdingP2() const noexcept { return m_holdingP2; }
+
     private:
         BotPlayerCheckpoint m_p1;
         BotPlayerCheckpoint m_p2;
         bool m_hasP2 = false;
+        bool m_holdingP1 = false;
+        bool m_holdingP2 = false;
         BotPlayLayerCheckpoint m_pl;
     };
 

@@ -25,15 +25,21 @@ namespace gdpp::ui {
 
     private:
         void showDeltaPop(float deltaPP, bool isChokeClear);
+        void onToggleAutoplayHitboxes(cocos2d::CCObject* sender);
+        void updateHitboxToggleLabel();
 
         cocos2d::CCLabelBMFont* m_ppLabel = nullptr;
         cocos2d::CCLabelBMFont* m_metaLabel = nullptr;
         cocos2d::CCLabelBMFont* m_statusPill = nullptr;
         cocos2d::CCLabelBMFont* m_deltaLabel = nullptr;
+        cocos2d::CCLabelBMFont* m_hbToggleLabel = nullptr;
+        CCMenuItemSpriteExtra* m_hbToggleBtn = nullptr;
         DifficultyGraphNode* m_miniGraph = nullptr;
 
         float m_deltaTimer = 0.f;
         bool m_deltaActive = false;
+        float m_clickFlashTimer = 0.f;
+        bool m_lastAutoplayHolding = false;
 
         // Cached values to skip redundant BMFont string rebuilds at 240+ FPS.
         std::string m_lastPPText;

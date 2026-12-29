@@ -87,6 +87,12 @@
             "description": "When enabled, flags runs using Eclipse cheats, Practice Mode, or StartPos as Unranked. Disabled by default for testing.",
             "type": "bool",
             "default": false
+        },
+        "autoplay-show-hitboxes": {
+            "name": "Autoplay Hitbox Overlay",
+            "description": "Show live blue/red hitboxes and click-flash ring around the player during Watch Autoplay.",
+            "type": "bool",
+            "default": true
         }
     }
 }

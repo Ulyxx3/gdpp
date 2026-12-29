@@ -81,7 +81,9 @@ namespace gdpp::ui {
         ProfileCallback onProfileUpdated,
         ActionCallback onPlayPP,
         WatchBotCallback onWatchBot,
-        ActionCallback onRecordBot
+        ActionCallback onRecordBot,
+        AutoFixCallback onAutoFix,
+        RecalcCallback onRecalcInEngine
     ) {
         auto* ret = new LevelAnalysisPopup();
         if (ret && ret->init(
@@ -91,7 +93,9 @@ namespace gdpp::ui {
                 std::move(onProfileUpdated),
                 std::move(onPlayPP),
                 std::move(onWatchBot),
-                std::move(onRecordBot))) {
+                std::move(onRecordBot),
+                std::move(onAutoFix),
+                std::move(onRecalcInEngine))) {
             ret->autorelease();
             return ret;
         }
@@ -106,7 +110,9 @@ namespace gdpp::ui {
         ProfileCallback onProfileUpdated,
         ActionCallback onPlayPP,
         WatchBotCallback onWatchBot,
-        ActionCallback onRecordBot
+        ActionCallback onRecordBot,
+        AutoFixCallback onAutoFix,
+        RecalcCallback onRecalcInEngine
     ) {
         if (!Popup::init(418.f, 288.f)) {
             return false;
@@ -119,6 +125,8 @@ namespace gdpp::ui {
         m_onPlayPP = std::move(onPlayPP);
         m_onWatchBot = std::move(onWatchBot);
         m_onRecordBot = std::move(onRecordBot);
+        m_onAutoFix = std::move(onAutoFix);
+        m_onRecalcInEngine = std::move(onRecalcInEngine);
         m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
         std::string title = level ? fmt::format("GD-PP Analysis: {}", level->m_levelName) : "GD-PP Level Analysis";
@@ -182,7 +190,7 @@ namespace gdpp::ui {
         auto* exportSpr = ButtonSprite::create("Export .gdr2", 90, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.36f);
         row1->addChild(CCMenuItemSpriteExtra::create(exportSpr, this, menu_selector(LevelAnalysisPopup::onExportReplayPressed)));
 
-        auto* editSpr = ButtonSprite::create("Edit Clicks", 84, true, "bigFont.fnt", "GJ_button_04.png", 22.f, 0.36f);
+        auto* editSpr = ButtonSprite::create("Edit Route", 86, true, "bigFont.fnt", "GJ_button_04.png", 22.f, 0.36f);
         row1->addChild(CCMenuItemSpriteExtra::create(editSpr, this, menu_selector(LevelAnalysisPopup::onEditClicksPressed)));
 
         row1->updateLayout();
@@ -202,7 +210,7 @@ namespace gdpp::ui {
         auto* recSpr = ButtonSprite::create("Record Bot", 92, true, "bigFont.fnt", "GJ_button_06.png", 22.f, 0.36f);
         row2->addChild(CCMenuItemSpriteExtra::create(recSpr, this, menu_selector(LevelAnalysisPopup::onRecordBotPressed)));
 
-        auto* botSpr = ButtonSprite::create("Watch Bot", 92, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.38f);
+        auto* botSpr = ButtonSprite::create("Watch Autoplay", 112, true, "bigFont.fnt", "GJ_button_05.png", 22.f, 0.32f);
         row2->addChild(CCMenuItemSpriteExtra::create(botSpr, this, menu_selector(LevelAnalysisPopup::onWatchBotPressed)));
 
         const bool isRated = level && level->m_stars.value() > 0;
@@ -285,13 +293,11 @@ namespace gdpp::ui {
         Popup::onExit();
     }
 
-    void LevelAnalysisPopup::onRescanPressed(CCObject* /*sender*/) {
-        if (m_statusLabel) {
-            m_statusLabel->setColor({180, 225, 255});
-            m_statusLabel->setString("Scanning level...");
-        }
-        if (m_onRescan) {
-            m_onRescan();
+    void LevelAnalysisPopup::onRescanPressed(CCObject* sender) {
+        auto cb = m_onRescan;
+        this->onClose(sender);
+        if (cb) {
+            cb();
         }
     }
 
@@ -591,11 +597,11 @@ namespace gdpp::ui {
 #endif
     }
 
-    void LevelAnalysisPopup::onEditClicksPressed(CCObject* /*sender*/) {
+    void LevelAnalysisPopup::openVisualEditor() {
         if (!m_profile.has_value()) {
             FLAlertLayer::create(
-                "Edit Clicks",
-                "Scan the level or load a replay first before editing clicks.",
+                "Edit Route",
+                "Scan the level or load a replay first before opening the Visual Route Editor.",
                 "OK"
             )->show();
             return;
@@ -612,9 +618,23 @@ namespace gdpp::ui {
                     }
                 }
             },
-            [selfRef](std::vector<gdpp::core::TickInput> inputs) {
+            [selfRef](std::vector<gdpp::core::TickInput> inputs, uint32_t startFromTick) {
                 if (auto self = selfRef.lock(); self && self->getParent() && self->m_onWatchBot) {
                     auto cb = self->m_onWatchBot;
+                    self->onClose(nullptr);
+                    cb(std::move(inputs), startFromTick);
+                }
+            },
+            [selfRef](std::vector<gdpp::core::TickInput> prefix, uint32_t startFromTick) {
+                if (auto self = selfRef.lock(); self && self->getParent() && self->m_onAutoFix) {
+                    auto cb = self->m_onAutoFix;
+                    self->onClose(nullptr);
+                    cb(std::move(prefix), startFromTick);
+                }
+            },
+            [selfRef](std::vector<gdpp::core::TickInput> inputs) {
+                if (auto self = selfRef.lock(); self && self->getParent() && self->m_onRecalcInEngine) {
+                    auto cb = self->m_onRecalcInEngine;
                     self->onClose(nullptr);
                     cb(std::move(inputs));
                 }
@@ -623,6 +643,10 @@ namespace gdpp::ui {
         if (editor) {
             editor->show();
         }
+    }
+
+    void LevelAnalysisPopup::onEditClicksPressed(CCObject* /*sender*/) {
+        this->openVisualEditor();
     }
 
     void LevelAnalysisPopup::onRecordBotPressed(CCObject* sender) {
@@ -636,21 +660,21 @@ namespace gdpp::ui {
     void LevelAnalysisPopup::onWatchBotPressed(CCObject* sender) {
         if (!m_profile.has_value() || m_profile->scannedInputs.empty()) {
             FLAlertLayer::create(
-                "Watch Bot",
-                "No click inputs are cached yet.\n\nUse <cr>Record Bot</c> (Practice) or <cj>Load Replay</c> (.gdr2) for a 100% completion bot!",
+                "Watch Autoplay",
+                "No route is cached yet.\n\nClick <cy>Rescan</c> to run the In-Engine Solver, or use <cr>Record Bot</c> / <cj>Load Replay</c>.",
                 "OK"
             )->show();
             return;
         }
-        if (m_profile->solverConfidence == "estimated") {
-            auto recCb = m_onRecordBot;
+        if (m_profile->solverConfidence == "estimated" || m_profile->solverConfidence == "partial") {
+            auto recCb = m_onRescan;
             auto watchCb = m_onWatchBot;
             auto inputs = m_profile->scannedInputs;
             WeakRef<LevelAnalysisPopup> selfRef = this;
             geode::createQuickPopup(
-                "Estimated Scan",
-                "Triggers blocked the offline solver — these clicks are geometric estimates and won't finish the level.\n\nUse <cr>Record Bot</c> (Practice) or <cj>Load Replay</c> (.gdr2) for a 100% completion bot!",
-                "Record Bot",
+                "Unverified Route",
+                "This route is not 100%-verified in real GD 2.2 physics yet.\n\nRun <cy>In-Engine Rescan</c> for an exact verified route, or watch anyway?",
+                "Rescan Now",
                 "Watch Anyway",
                 [selfRef, recCb, watchCb, inputs = std::move(inputs)](auto, bool btn2) mutable {
                     if (auto self = selfRef.lock(); self && self->getParent()) {
@@ -659,7 +683,7 @@ namespace gdpp::ui {
                     if (!btn2) {
                         if (recCb) recCb();
                     } else {
-                        if (watchCb) watchCb(std::move(inputs));
+                        if (watchCb) watchCb(std::move(inputs), 0u);
                     }
                 }
             );
@@ -669,7 +693,7 @@ namespace gdpp::ui {
         auto inputs = m_profile->scannedInputs;
         this->onClose(sender);
         if (cb) {
-            cb(std::move(inputs));
+            cb(std::move(inputs), 0u);
         }
     }
 

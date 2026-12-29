@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -8,13 +9,15 @@ namespace gdpp::core {
 
     constexpr double PHYSICS_TPS = 240.0;
     constexpr double HALF_TICK_TPS = 480.0;
-    constexpr uint32_t PROFILE_SCHEMA_VERSION = 3;
+    constexpr uint32_t PROFILE_SCHEMA_VERSION = 4;
 
     enum class SessionMode : uint8_t {
         None,
         SafeNoclipPP,
         Autoplay,
-        RecordBot
+        RecordBot,
+        InEngineScan,
+        InEngineAnalyze
     };
 
     /// @brief Converts GD 2.208+ `m_gameState.m_currentProgress` (480 half-ticks/s) to 240 TPS ticks.
@@ -98,6 +101,59 @@ namespace gdpp::core {
         std::vector<ActionWindow> scannedActions;
 
         [[nodiscard]] bool isRated() const noexcept { return starsCount > 0; }
+    };
+
+    // Local-only visual snapshot types for the Interactive Trajectory & Layout Editor
+    enum class VisualHitboxKind : uint8_t {
+        Solid,
+        Passable,
+        HazardRect,
+        HazardCircle,
+        HazardOBB,
+        Slope,
+        Orb,
+        Pad,
+        Portal
+    };
+
+    struct VisualHitbox {
+        VisualHitboxKind kind = VisualHitboxKind::Solid;
+        int32_t objectId = 0;
+        float minX = 0.f;
+        float minY = 0.f;
+        float maxX = 0.f;
+        float maxY = 0.f;
+        std::array<float, 8> poly{}; // Up to 4 vertices (x0,y0,x1,y1,...)
+        uint8_t polyCount = 0;       // 0 = rect/circle, 3 = triangle, 4 = quad/OBB
+        float cx = 0.f;
+        float cy = 0.f;
+        float radius = 0.f;
+        uint8_t subType = 0;         // Mode/orb/pad/slope hint
+    };
+
+    struct TrajectorySample {
+        uint32_t tick = 0;
+        float x = 0.f;
+        float y = 0.f;
+        float vy = 0.f;
+        float rotation = 0.f;
+        PlayerMode mode = PlayerMode::Cube;
+        float speedMult = 1.f;
+        bool isUpsideDown = false;
+        bool isMini = false;
+        bool isHolding = false;
+        bool isDual = false;
+        float p2x = 0.f;
+        float p2y = 0.f;
+        bool alive = true;
+    };
+
+    struct LevelVisualSnapshot {
+        int32_t levelId = 0;
+        int32_t levelVersion = 0;
+        float levelEndX = 0.f;
+        std::vector<VisualHitbox> hitboxes;
+        std::vector<TrajectorySample> trajectory;
     };
 
     enum class SectionStatus : uint8_t {

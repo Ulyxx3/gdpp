@@ -77,6 +77,20 @@ namespace gdpp::ui {
         m_statusPill->setColor({110, 240, 145});
         this->addChild(m_statusPill, 2);
 
+        // Autoplay live hitbox toggle button (only visible in Autoplay mode)
+        auto* hbMenu = CCMenu::create();
+        hbMenu->setPosition({0.f, 0.f});
+        m_hbToggleLabel = CCLabelBMFont::create("HB:ON", "bigFont.fnt");
+        m_hbToggleLabel->setScale(0.21f);
+        m_hbToggleBtn = CCMenuItemSpriteExtra::create(
+            m_hbToggleLabel, this, menu_selector(PPHudLayer::onToggleAutoplayHitboxes)
+        );
+        m_hbToggleBtn->setPosition({HUD_W - 21.f, HUD_H - 11.f});
+        m_hbToggleBtn->setVisible(false);
+        hbMenu->addChild(m_hbToggleBtn);
+        this->addChild(hbMenu, 4);
+        this->updateHitboxToggleLabel();
+
         // Mini Difficulty Curve with live progress cursor
         m_miniGraph = DifficultyGraphNode::create({HUD_W - 12.f, 24.f}, GraphStyle::Compact);
         m_miniGraph->setPosition({HUD_W * 0.5f, 16.f});
@@ -108,6 +122,19 @@ namespace gdpp::ui {
         m_deltaActive = true;
     }
 
+    void PPHudLayer::onToggleAutoplayHitboxes(CCObject* /*sender*/) {
+        bool cur = Mod::get()->getSettingValue<bool>("autoplay-show-hitboxes");
+        Mod::get()->setSettingValue<bool>("autoplay-show-hitboxes", !cur);
+        this->updateHitboxToggleLabel();
+    }
+
+    void PPHudLayer::updateHitboxToggleLabel() {
+        if (!m_hbToggleLabel) return;
+        bool on = Mod::get()->getSettingValue<bool>("autoplay-show-hitboxes");
+        m_hbToggleLabel->setString(on ? "HB:ON" : "HB:OFF");
+        m_hbToggleLabel->setColor(on ? ccColor3B{110, 245, 165} : ccColor3B{195, 195, 205});
+    }
+
     void PPHudLayer::resetDisplay() {
         m_lastPPText.clear();
         m_lastMetaText.clear();
@@ -115,6 +142,8 @@ namespace gdpp::ui {
         m_lastCursorPct = -10.f;
         m_deltaActive = false;
         m_deltaTimer = 0.f;
+        m_clickFlashTimer = 0.f;
+        m_lastAutoplayHolding = false;
 
         if (m_deltaLabel) {
             m_deltaLabel->setOpacity(0);
@@ -157,6 +186,22 @@ namespace gdpp::ui {
         const bool isAutoplay = (st.mode == gdpp::core::SessionMode::Autoplay);
         const bool isRecBot = (st.mode == gdpp::core::SessionMode::RecordBot);
 
+        if (m_hbToggleBtn) {
+            m_hbToggleBtn->setVisible(isAutoplay);
+            if (isAutoplay) {
+                this->updateHitboxToggleLabel();
+            }
+        }
+        if (isAutoplay) {
+            if (st.autoplayHolding && !m_lastAutoplayHolding) {
+                m_clickFlashTimer = 0.14f;
+            }
+            m_lastAutoplayHolding = st.autoplayHolding;
+            if (m_clickFlashTimer > 0.f) {
+                m_clickFlashTimer = std::max(0.f, m_clickFlashTimer - dt);
+            }
+        }
+
         // Update PP / mode text only when displayed string changes.
         if (m_ppLabel) {
             std::string ppText = isAutoplay
@@ -180,12 +225,15 @@ namespace gdpp::ui {
             std::string metaText;
             ccColor3B metaColor{215, 224, 238};
             if (isAutoplay) {
+                const bool flash = m_clickFlashTimer > 0.f;
                 metaText = fmt::format(
                     "BOT: {} | {:.1f}%",
-                    st.autoplayHolding ? "HOLD" : "IDLE",
+                    flash ? "CLICK!" : (st.autoplayHolding ? "HOLD" : "IDLE"),
                     st.progressPct
                 );
-                metaColor = st.autoplayHolding ? ccColor3B{115, 255, 160} : ccColor3B{195, 215, 240};
+                metaColor = flash
+                    ? ccColor3B{255, 235, 95}
+                    : (st.autoplayHolding ? ccColor3B{115, 255, 160} : ccColor3B{195, 215, 240});
             } else if (isRecBot) {
                 metaText = fmt::format(
                     "Clicks: {} | {:.1f}%",

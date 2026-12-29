@@ -14,13 +14,16 @@
 
 namespace gdpp::ui {
 
-    /// @brief Geode v6 popup displaying full Difficulty Curve, stats, Rescan, Load Replay,
-    /// Export .gdr2, Edit Clicks, Watch Bot (Autoplay), and Play PP.
+    /// @brief Geode v6 popup displaying full Difficulty Curve, stats, Rescan (In-Engine),
+    /// Load Replay (optional), Export .gdr2, Edit Route (Visual Trajectory Editor),
+    /// Record Bot, Watch Autoplay, and Play PP.
     class LevelAnalysisPopup : public geode::Popup {
     public:
         using ProfileCallback = std::function<void(gdpp::core::LevelDifficultyProfile const&)>;
         using ActionCallback = std::function<void()>;
-        using WatchBotCallback = std::function<void(std::vector<gdpp::core::TickInput>)>;
+        using WatchBotCallback = std::function<void(std::vector<gdpp::core::TickInput>, uint32_t startFromTick)>;
+        using AutoFixCallback = std::function<void(std::vector<gdpp::core::TickInput> prefix, uint32_t startFromTick)>;
+        using RecalcCallback = std::function<void(std::vector<gdpp::core::TickInput> inputs)>;
 
         static LevelAnalysisPopup* create(
             GJGameLevel* level,
@@ -29,10 +32,13 @@ namespace gdpp::ui {
             ProfileCallback onProfileUpdated,
             ActionCallback onPlayPP,
             WatchBotCallback onWatchBot = nullptr,
-            ActionCallback onRecordBot = nullptr
+            ActionCallback onRecordBot = nullptr,
+            AutoFixCallback onAutoFix = nullptr,
+            RecalcCallback onRecalcInEngine = nullptr
         );
 
         void updateProfile(std::optional<gdpp::core::LevelDifficultyProfile> profile);
+        void openVisualEditor();
 
     protected:
         bool init(
@@ -42,7 +48,9 @@ namespace gdpp::ui {
             ProfileCallback onProfileUpdated,
             ActionCallback onPlayPP,
             WatchBotCallback onWatchBot,
-            ActionCallback onRecordBot
+            ActionCallback onRecordBot,
+            AutoFixCallback onAutoFix,
+            RecalcCallback onRecalcInEngine
         );
 
         void onExit() override;
@@ -71,6 +79,8 @@ namespace gdpp::ui {
         ActionCallback m_onPlayPP;
         WatchBotCallback m_onWatchBot;
         ActionCallback m_onRecordBot;
+        AutoFixCallback m_onAutoFix;
+        RecalcCallback m_onRecalcInEngine;
         std::shared_ptr<std::atomic<bool>> m_cancelFlag;
         uint64_t m_pendingTaskId = 0;
     };
