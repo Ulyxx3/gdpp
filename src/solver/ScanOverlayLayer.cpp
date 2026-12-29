@@ -19,6 +19,7 @@ namespace gdpp::solver {
 
         ccColor3B decisionColor(std::string const& d) noexcept {
             if (d == "COAST") return {145, 228, 255};
+            if (d == "RELEASE") return {145, 248, 242};
             if (d == "CLICK" || d == "TAP") return {120, 250, 155};
             if (d == "HOLD") return {255, 232, 95};
             if (d == "ORB") return {255, 195, 75};

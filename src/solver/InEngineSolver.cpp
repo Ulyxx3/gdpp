@@ -560,13 +560,26 @@ namespace gdpp::solver {
         uint32_t horizonTicks,
         float curCps
     ) {
+        auto const baseMode = (pl && pl->m_player1) ? detectMode(pl->m_player1) : gdpp::core::PlayerMode::Cube;
+        const bool isRobotMode = (baseMode == gdpp::core::PlayerMode::Robot);
+        const bool isDiscreteMode = (baseMode == gdpp::core::PlayerMode::Cube ||
+                                     baseMode == gdpp::core::PlayerMode::Ball ||
+                                     baseMode == gdpp::core::PlayerMode::UFO ||
+                                     baseMode == gdpp::core::PlayerMode::Spider);
+
         RolloutOutcome out;
         out.arc.label = plan.label;
         out.metrics.horizonTicks = horizonTicks;
         out.metrics.isCoast = plan.isCoast;
-        out.metrics.clickCount = plan.clickCount;
+        out.metrics.isReleaseToNeutral = plan.isReleaseToNeutral;
+        out.metrics.isTimedAction = plan.isTimedAction;
+        out.metrics.timingOffsetTicks = plan.timingOffsetTicks;
+        out.metrics.isDiscreteMode = isDiscreteMode;
+        out.metrics.isRobotMode = isRobotMode;
+        out.metrics.pressCount = plan.pressCount;
+        out.metrics.clickCount = plan.pressCount;
         out.metrics.minHoldTicks = plan.minHoldTicks;
-        out.metrics.localCps = curCps + (plan.clickCount > 0 ? static_cast<float>(plan.clickCount) : 0.f);
+        out.metrics.localCps = curCps + static_cast<float>(plan.pressCount);
 
         if (!pl || !pl->m_player1 || !m_simPlayer1) {
             return out;
@@ -595,6 +608,10 @@ namespace gdpp::solver {
 
         m_predDied = false;
         bool simHolding = m_liveHoldingP1;
+        bool prevOnGround = base->m_isOnGround;
+        uint32_t idleHoldTicks = 0;
+        uint32_t autoJumpCount = 0;
+        uint32_t activeRobotHoldTicks = 0;
         size_t trIdx = 0;
         std::unordered_set<GameObject*> usedObjects;
         out.arc.points.reserve(horizonTicks / 3u + 2u);
@@ -690,6 +707,27 @@ namespace gdpp::solver {
 
             sim->update(stepDt);
 
+            // Track hold hygiene in discrete/Robot modes to eliminate permanent-hold reward hacking.
+            if (isDiscreteMode || isRobotMode) {
+                const bool nowOnGround = sim->m_isOnGround;
+                if (simHolding) {
+                    if (!prevOnGround && nowOnGround) {
+                        ++autoJumpCount;
+                    }
+                    if (isDiscreteMode && !nowOnGround) {
+                        ++idleHoldTicks;
+                    } else if (isRobotMode) {
+                        ++activeRobotHoldTicks;
+                        if (activeRobotHoldTicks > 52u || sim->m_yVelocity <= 0.0) {
+                            ++idleHoldTicks;
+                        }
+                    }
+                } else {
+                    activeRobotHoldTicks = 0u;
+                }
+                prevOnGround = nowOnGround;
+            }
+
             const CCPoint pos = sim->getPosition();
             out.metrics.maxX = std::max(out.metrics.maxX, pos.x);
             out.arc.survivedTicks = step + 1u;
@@ -712,6 +750,9 @@ namespace gdpp::solver {
         out.metrics.nextTargetY = m_corridorPlanner.sampleTargetY(endPos.x + 120.f) + plan.targetYBias;
         out.metrics.gapHeightAtEnd = m_corridorPlanner.sampleGapHeight(endPos.x);
         out.metrics.minRedClearance = minRedClear;
+        out.metrics.endsHolding = simHolding;
+        out.metrics.idleHoldTicks = idleHoldTicks;
+        out.metrics.autoJumpCount = autoJumpCount;
 
         // 2-ply Escape Margin Micro-Probe ("Don't Box Yourself In"):
         // Continue 48 ticks from rollout endpoint to verify player still has breathing room!
@@ -753,34 +794,59 @@ namespace gdpp::solver {
         const float yBias = m_activeTargetYBias;
         const bool skipOrbs = m_activeSkipOrbsBias;
 
-        // 1. Coast (always first!)
+        // Helper for emitting clean press+release TAPs (default human behavior in discrete modes)
+        auto makeCleanTap = [&](uint32_t offset, uint16_t holdDur, char const* label, bool isTimed) {
+            std::vector<TransitionOffset> trs;
+            if (currentlyHolding) {
+                trs.push_back({.offsetTicks = (offset > 2u) ? (offset - 2u) : 0u, .isPress = false});
+            }
+            trs.push_back({.offsetTicks = offset, .isPress = true});
+            trs.push_back({.offsetTicks = offset + holdDur, .isPress = false});
+            return CandidatePlan{
+                .transitions = std::move(trs),
+                .isCoast = false,
+                .isReleaseToNeutral = false,
+                .isTimedAction = isTimed,
+                .timingOffsetTicks = offset,
+                .targetYBias = yBias,
+                .pressCount = 1,
+                .minHoldTicks = holdDur,
+                .label = label
+            };
+        };
+
+        // 1. Always evaluate Coast first (matches current hold state).
         plans.push_back(CandidatePlan{
             .transitions = {},
             .isCoast = true,
             .targetYBias = yBias,
-            .clickCount = 0,
+            .pressCount = 0,
             .minHoldTicks = 0,
             .label = "COAST"
         });
 
-        // 2. Multi-step Ship / Wave / Swing corridor steering arcs
+        // 2. Multi-step Ship / Wave / Swing corridor steering arcs (continuous flight modes).
         if (sensor.isShipLike) {
-            plans.push_back(CandidatePlan{
-                .transitions = {{.offsetTicks = 0u, .isPress = true}},
-                .closedLoopCorridorSteer = true,
-                .targetYBias = yBias,
-                .clickCount = 1,
-                .minHoldTicks = 16,
-                .label = "HOLD"
-            });
-            plans.push_back(CandidatePlan{
-                .transitions = {{.offsetTicks = 0u, .isPress = false}},
-                .closedLoopCorridorSteer = true,
-                .targetYBias = yBias,
-                .clickCount = 1,
-                .minHoldTicks = 16,
-                .label = "RELEASE"
-            });
+            if (currentlyHolding) {
+                plans.push_back(CandidatePlan{
+                    .transitions = {{.offsetTicks = 0u, .isPress = false}},
+                    .isReleaseToNeutral = true,
+                    .closedLoopCorridorSteer = true,
+                    .targetYBias = yBias,
+                    .pressCount = 0,
+                    .minHoldTicks = 0,
+                    .label = "RELEASE"
+                });
+            } else {
+                plans.push_back(CandidatePlan{
+                    .transitions = {{.offsetTicks = 0u, .isPress = true}},
+                    .closedLoopCorridorSteer = true,
+                    .targetYBias = yBias,
+                    .pressCount = 1,
+                    .minHoldTicks = 16,
+                    .label = "HOLD"
+                });
+            }
             for (uint16_t d : {uint16_t(16), uint16_t(32)}) {
                 plans.push_back(CandidatePlan{
                     .transitions = {
@@ -789,7 +855,7 @@ namespace gdpp::solver {
                     },
                     .closedLoopCorridorSteer = true,
                     .targetYBias = yBias,
-                    .clickCount = 1,
+                    .pressCount = currentlyHolding ? 0u : 1u,
                     .minHoldTicks = d,
                     .label = currentlyHolding ? "RELEASE" : "HOLD"
                 });
@@ -798,85 +864,65 @@ namespace gdpp::solver {
         }
 
         // 3. Discrete modes (Cube / Ball / UFO / Spider / Robot):
-        plans.push_back(CandidatePlan{
-            .transitions = {{.offsetTicks = 0u, .isPress = !currentlyHolding}},
-            .targetYBias = yBias,
-            .clickCount = 1,
-            .minHoldTicks = 12,
-            .label = currentlyHolding ? "RELEASE" : "HOLD"
-        });
-
-        if (!currentlyHolding) {
+        //    If currently holding, ALWAYS offer a zero-cost RELEASE back to neutral!
+        if (currentlyHolding) {
             plans.push_back(CandidatePlan{
-                .transitions = {{.offsetTicks = 0u, .isPress = true}, {.offsetTicks = 12u, .isPress = false}},
+                .transitions = {{.offsetTicks = 0u, .isPress = false}},
+                .isReleaseToNeutral = true,
                 .targetYBias = yBias,
-                .clickCount = 1,
-                .minHoldTicks = 12,
-                .label = "CLICK"
-            });
-        } else {
-            plans.push_back(CandidatePlan{
-                .transitions = {{.offsetTicks = 0u, .isPress = false}, {.offsetTicks = 12u, .isPress = true}},
-                .targetYBias = yBias,
-                .clickCount = 1,
-                .minHoldTicks = 12,
+                .pressCount = 0,
+                .minHoldTicks = 0,
                 .label = "RELEASE"
             });
         }
 
+        // Default Robot arcs (bounded holds that release cleanly at apex)
         if (sensor.mode == gdpp::core::PlayerMode::Robot) {
-            for (uint16_t dur : {uint16_t(16), uint16_t(32), uint16_t(48)}) {
-                plans.push_back(CandidatePlan{
-                    .transitions = {{.offsetTicks = 0u, .isPress = true}, {.offsetTicks = dur, .isPress = false}},
-                    .targetYBias = yBias,
-                    .clickCount = 1,
-                    .minHoldTicks = dur,
-                    .label = "HOLD"
-                });
+            plans.push_back(makeCleanTap(0u, 12u, "TAP", false));
+            plans.push_back(makeCleanTap(0u, 24u, "HOLD", false));
+            plans.push_back(makeCleanTap(0u, 38u, "HOLD", false));
+        } else {
+            // Default Cube/Ball/UFO/Spider action is a clean discrete TAP (never permanent hold!)
+            plans.push_back(makeCleanTap(0u, 11u, "TAP", false));
+        }
+
+        // 4. Multi-point interior timing sampling (0%, 25%, 50%, 75%, 100%) for imminent obstacle!
+        if (coastDied && coastDeathStep > 8u) {
+            const uint32_t latest = (coastDeathStep > 6u) ? (coastDeathStep - 6u) : 0u;
+            const uint32_t earliest = (latest > 44u) ? (latest - 44u) : 0u;
+            auto offsets = gdpp::core::sampleInteriorTimings(earliest, latest);
+            for (uint32_t off : offsets) {
+                plans.push_back(makeCleanTap(off, 11u, "TAP", true));
+            }
+        } else if (!sensor.hasUpcomingOrb) {
+            // Even when coasting survives short-term, sample 3 interior proactive jump timings
+            // so the bot can align early onto higher safe platforms/corridors if advantageous.
+            for (uint32_t off : {12u, 26u, 42u}) {
+                plans.push_back(makeCleanTap(off, 11u, "TAP", true));
             }
         }
 
-        // Targeted Orb timings (skip when strategy explicitly tests skipping orb)
+        // 5. Targeted Orb timings across full 0%/25%/50%/75%/100% overlap window
         if (sensor.hasUpcomingOrb && !skipOrbs) {
             const float dx = std::max(0.f, sensor.nextOrbX - sensor.playerX);
             const int32_t eta = static_cast<int32_t>(std::round((dx / sensor.speedUnitsPerSec) * 240.0));
-            const uint16_t holdDur = sensor.nextOrbIsDash ? 34u : 12u;
-            for (int32_t delta : {-6, 0, 6}) {
-                const uint32_t off = static_cast<uint32_t>(std::max(0, eta + delta));
-                if (off >= ANTICIPATION_HORIZON_TICKS - 16u) continue;
-                std::vector<TransitionOffset> trs;
-                if (currentlyHolding) {
-                    trs.push_back({.offsetTicks = (off > 2u) ? (off - 2u) : 0u, .isPress = false});
-                }
-                trs.push_back({.offsetTicks = off, .isPress = true});
-                trs.push_back({.offsetTicks = off + holdDur, .isPress = false});
-                plans.push_back(CandidatePlan{
-                    .transitions = std::move(trs),
-                    .targetYBias = yBias,
-                    .clickCount = 1,
-                    .minHoldTicks = holdDur,
-                    .label = "ORB"
-                });
+            const uint16_t holdDur = sensor.nextOrbIsDash ? 34u : 10u;
+            const uint32_t earliest = static_cast<uint32_t>(std::max(0, eta - 12));
+            const uint32_t latest = static_cast<uint32_t>(
+                std::min<int32_t>(static_cast<int32_t>(ANTICIPATION_HORIZON_TICKS) - 20, std::max(0, eta + 12))
+            );
+            auto orbOffsets = gdpp::core::sampleInteriorTimings(earliest, latest);
+            for (uint32_t off : orbOffsets) {
+                plans.push_back(makeCleanTap(off, holdDur, "ORB", true));
             }
-        }
-
-        // Delayed jumps timed right before a predicted Coast collision
-        if (coastDied && coastDeathStep > 10u) {
-            for (uint32_t lead : {28u, 16u, 8u}) {
-                if (coastDeathStep <= lead) continue;
-                const uint32_t off = coastDeathStep - lead;
-                std::vector<TransitionOffset> trs;
-                if (currentlyHolding) {
-                    trs.push_back({.offsetTicks = (off > 2u) ? (off - 2u) : 0u, .isPress = false});
-                }
-                trs.push_back({.offsetTicks = off, .isPress = true});
-                trs.push_back({.offsetTicks = off + 12u, .isPress = false});
+            // Allow one deliberate orb buffer HOLD only when the orb is very close (< 40 units)
+            if (dx < 40.f && !currentlyHolding) {
                 plans.push_back(CandidatePlan{
-                    .transitions = std::move(trs),
+                    .transitions = {{.offsetTicks = 0u, .isPress = true}},
                     .targetYBias = yBias,
-                    .clickCount = 1,
+                    .pressCount = 1,
                     .minHoldTicks = 12,
-                    .label = "CLICK"
+                    .label = "HOLD"
                 });
             }
         }
@@ -936,35 +982,35 @@ namespace gdpp::solver {
         m_strategyBiasUntilTick = baseTick + 180u;
 
         switch (strategy) {
+            case gdpp::core::RecoveryStrategy::MidCenterTiming:
+                m_liveInputs.push_back({.tick = baseTick + 12u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 23u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::MidEarlyTiming:
+                m_liveInputs.push_back({.tick = baseTick + 5u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 16u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::MidLateTiming:
+                m_liveInputs.push_back({.tick = baseTick + 20u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 31u, .isPress = false});
+                break;
             case gdpp::core::RecoveryStrategy::AimUpperCorridor:
                 m_activeTargetYBias = 36.f;
                 m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                m_liveInputs.push_back({.tick = baseTick + 17u, .isPress = false});
+                m_liveInputs.push_back({.tick = baseTick + 15u, .isPress = false});
                 break;
             case gdpp::core::RecoveryStrategy::AimLowerCorridor:
                 m_activeTargetYBias = -36.f;
                 m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
                 break;
-            case gdpp::core::RecoveryStrategy::DelayClickPlus8:
-                m_liveInputs.push_back({.tick = baseTick + 9u, .isPress = true});
-                m_liveInputs.push_back({.tick = baseTick + 21u, .isPress = false});
-                break;
-            case gdpp::core::RecoveryStrategy::EarlyClickMinus8:
-                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                m_liveInputs.push_back({.tick = baseTick + 13u, .isPress = false});
-                break;
             case gdpp::core::RecoveryStrategy::ToggleOrbChoice:
                 m_activeSkipOrbsBias = true;
                 m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
                 break;
-            case gdpp::core::RecoveryStrategy::ShortHold:
-                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                m_liveInputs.push_back({.tick = baseTick + 10u, .isPress = false});
-                break;
-            case gdpp::core::RecoveryStrategy::LongHold:
+            case gdpp::core::RecoveryStrategy::SustainedHold:
             default:
                 m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                m_liveInputs.push_back({.tick = baseTick + 38u, .isPress = false});
+                m_liveInputs.push_back({.tick = baseTick + 35u, .isPress = false});
                 break;
         }
         m_liveInputs = gdpp::core::sanitizeTickInputs(std::move(m_liveInputs));
@@ -1198,7 +1244,7 @@ namespace gdpp::solver {
                 .transitions = {},
                 .isCoast = true,
                 .targetYBias = m_activeTargetYBias,
-                .clickCount = 0,
+                .pressCount = 0,
                 .minHoldTicks = 0,
                 .label = "COAST"
             };

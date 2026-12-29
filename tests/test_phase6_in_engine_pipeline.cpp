@@ -416,3 +416,167 @@ GDPP_TEST(BacktrackControllerExhaustsAllStrategiesBeforePoppingAndCapsPerFrame) 
     EXPECT_EQ(backToC1.checkpointId, c1);
     EXPECT_EQ(backToC1.branchNumber, 1u);
 }
+
+GDPP_TEST(IntermediateTimingBeatsEarliestAndLatestEdges) {
+    // 1. Multi-point sampling covers 0%, 25%, 50%, 75%, 100%
+    auto samples = sampleInteriorTimings(100u, 140u);
+    EXPECT_EQ(samples.size(), 5u);
+    EXPECT_EQ(samples[0], 100u);
+    EXPECT_EQ(samples[1], 110u);
+    EXPECT_EQ(samples[2], 120u);
+    EXPECT_EQ(samples[3], 130u);
+    EXPECT_EQ(samples[4], 140u);
+
+    // 2. Wide surviving cluster: interior center (120) strictly beats edges (100 and 140)
+    std::vector<AnticipatoryRolloutMetrics> cluster;
+    for (uint32_t off : samples) {
+        cluster.push_back(AnticipatoryRolloutMetrics{
+            .survivedTicks = 288,
+            .horizonTicks = 288,
+            .survivedFullHorizon = true,
+            .startX = 0.f,
+            .maxX = 370.f,
+            .endX = 370.f,
+            .endY = 15.f,
+            .endVy = 0.f,
+            .targetYAtEnd = 15.f,
+            .nextTargetY = 15.f,
+            .gapHeightAtEnd = 200.f,
+            .minRedClearance = 20.f,
+            .escapeProbeSurvived = true,
+            .escapeProbeClearance = 25.f,
+            .isCoast = false,
+            .pressCount = 1,
+            .isDiscreteMode = true,
+            .isTimedAction = true,
+            .timingOffsetTicks = off,
+            .minHoldTicks = 11
+        });
+    }
+    auto dCluster = selectBestAnticipatoryOption(cluster, 30u);
+    EXPECT_EQ(dCluster.bestIndex, 2u); // 120 (50% center)
+
+    // 3. Real PhysicsSim course: spike 1 at x=300, overhead spike at x=210 (earliest hits) &
+    //    late jump clips spike 1 — interior timing clears cleanly!
+    LevelData lvl;
+    lvl.header.startMode = PlayerMode::Cube;
+    lvl.header.startSpeedMult = 1.0f;
+    lvl.addObject(LevelObject{.id = 8, .x = 300.f, .y = 15.f}, true);
+    lvl.addObject(LevelObject{.id = 8, .x = 240.f, .y = 108.f, .rotationDeg = 180.f}, true);
+    lvl.levelEndX = 560.f;
+    lvl.finalize();
+
+    // Sample [160, 210] across 0%, 25%, 50%, 75%, 100%
+    auto simOffsets = sampleInteriorTimings(160u, 210u);
+    std::vector<AnticipatoryRolloutMetrics> simMetrics;
+    for (uint32_t off : simOffsets) {
+        std::vector<TickInput> inp = {
+            {.tick = off, .isPress = true, .isPlayer2 = false},
+            {.tick = off + 11u, .isPress = false, .isPlayer2 = false}
+        };
+        auto summary = PhysicsSim::simulatePath(lvl, inp, 450u);
+        simMetrics.push_back(AnticipatoryRolloutMetrics{
+            .survivedTicks = summary.ticksSimulated,
+            .horizonTicks = 450u,
+            .survivedFullHorizon = summary.survived,
+            .startX = 0.f,
+            .maxX = summary.maxX,
+            .endX = summary.maxX,
+            .endY = 15.f,
+            .targetYAtEnd = 15.f,
+            .nextTargetY = 15.f,
+            .minRedClearance = summary.survived ? 20.f : 0.f,
+            .escapeProbeSurvived = summary.survived,
+            .escapeProbeClearance = summary.survived ? 20.f : 0.f,
+            .isCoast = false,
+            .pressCount = 1,
+            .isDiscreteMode = true,
+            .isTimedAction = true,
+            .timingOffsetTicks = off,
+            .minHoldTicks = 11
+        });
+    }
+    auto dSim = selectBestAnticipatoryOption(simMetrics, 30u);
+    // Selected tick must be strictly interior (not the earliest or latest edge)
+    EXPECT_TRUE(simOffsets[dSim.bestIndex] > simOffsets.front());
+    EXPECT_TRUE(simOffsets[dSim.bestIndex] < simOffsets.back());
+    EXPECT_TRUE(simMetrics[dSim.bestIndex].survivedFullHorizon);
+}
+
+GDPP_TEST(NoPermanentHoldRewardHackPrefersCleanTaps) {
+    // Compare two surviving Cube rollouts over a multi-jump sequence:
+    //   0: Permanent HOLD (auto-jumps across landing, lingers airborne)
+    //   1: Clean TAPs (2 distinct press+release taps, returns to neutral)
+    AnticipatoryRolloutMetrics permHold{
+        .survivedTicks = 288,
+        .horizonTicks = 288,
+        .survivedFullHorizon = true,
+        .startX = 0.f,
+        .maxX = 370.f,
+        .endX = 370.f,
+        .endY = 15.f,
+        .targetYAtEnd = 15.f,
+        .nextTargetY = 15.f,
+        .minRedClearance = 20.f,
+        .escapeProbeSurvived = true,
+        .escapeProbeClearance = 25.f,
+        .isCoast = false,
+        .pressCount = 1,
+        .endsHolding = true,
+        .isDiscreteMode = true,
+        .idleHoldTicks = 80,
+        .autoJumpCount = 1,
+        .minHoldTicks = 200
+    };
+    AnticipatoryRolloutMetrics cleanTaps{
+        .survivedTicks = 288,
+        .horizonTicks = 288,
+        .survivedFullHorizon = true,
+        .startX = 0.f,
+        .maxX = 370.f,
+        .endX = 370.f,
+        .endY = 15.f,
+        .targetYAtEnd = 15.f,
+        .nextTargetY = 15.f,
+        .minRedClearance = 20.f,
+        .escapeProbeSurvived = true,
+        .escapeProbeClearance = 25.f,
+        .isCoast = false,
+        .pressCount = 2,
+        .endsHolding = false,
+        .isDiscreteMode = true,
+        .idleHoldTicks = 0,
+        .autoJumpCount = 0,
+        .minHoldTicks = 11
+    };
+
+    EXPECT_TRUE(scoreAnticipatoryRollout(cleanTaps) > scoreAnticipatoryRollout(permHold));
+
+    // Releasing back to neutral (0 presses) strictly beats staying stuck holding!
+    AnticipatoryRolloutMetrics releaseNeutral{
+        .survivedTicks = 288,
+        .horizonTicks = 288,
+        .survivedFullHorizon = true,
+        .startX = 0.f,
+        .maxX = 370.f,
+        .endX = 370.f,
+        .endY = 15.f,
+        .targetYAtEnd = 15.f,
+        .nextTargetY = 15.f,
+        .minRedClearance = 20.f,
+        .escapeProbeSurvived = true,
+        .escapeProbeClearance = 25.f,
+        .isCoast = false,
+        .pressCount = 0,
+        .isReleaseToNeutral = true,
+        .endsHolding = false,
+        .isDiscreteMode = true
+    };
+    AnticipatoryRolloutMetrics lingerCoast = releaseNeutral;
+    lingerCoast.isReleaseToNeutral = false;
+    lingerCoast.isCoast = true;
+    lingerCoast.endsHolding = true;
+    lingerCoast.idleHoldTicks = 60;
+
+    EXPECT_TRUE(scoreAnticipatoryRollout(releaseNeutral) > scoreAnticipatoryRollout(lingerCoast));
+}

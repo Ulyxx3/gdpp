@@ -186,6 +186,24 @@ namespace gdpp::core {
         return std::min(std::prev(it)->gapHeight, it->gapHeight);
     }
 
+    std::vector<uint32_t> sampleInteriorTimings(uint32_t earliestTick, uint32_t latestTick) {
+        std::vector<uint32_t> out;
+        if (latestTick <= earliestTick) {
+            out.push_back(earliestTick);
+            return out;
+        }
+        const uint32_t span = latestTick - earliestTick;
+        constexpr double kFractions[5] = {0.0, 0.25, 0.50, 0.75, 1.0};
+        out.reserve(5);
+        for (double f : kFractions) {
+            const uint32_t t = earliestTick + static_cast<uint32_t>(std::round(static_cast<double>(span) * f));
+            if (out.empty() || out.back() != t) {
+                out.push_back(t);
+            }
+        }
+        return out;
+    }
+
     float scoreAnticipatoryRollout(AnticipatoryRolloutMetrics const& m) noexcept {
         float score = 0.f;
         if (m.survivedFullHorizon) {
@@ -214,16 +232,33 @@ namespace gdpp::core {
         // Red hazard clearance
         score += std::clamp(m.minRedClearance, 0.f, 45.f) * 3.5f;
 
-        // Human cleanliness
-        if (m.isCoast && m.survivedFullHorizon && m.escapeProbeSurvived) {
+        // Hold hygiene & true human low-effort model:
+        //   - Penalize DISTINCT PRESS events ONLY (never penalize releasing to neutral!)
+        //   - Eliminate permanent-hold reward hacking in discrete/Robot modes.
+        const bool tapMode = m.isDiscreteMode || m.isRobotMode;
+        const uint32_t presses = (m.pressCount > 0u) ? m.pressCount : (m.isReleaseToNeutral ? 0u : m.clickCount);
+
+        if (m.isReleaseToNeutral && presses == 0u) {
+            if (tapMode && m.survivedFullHorizon) {
+                score += 95.f;
+            }
+        } else if (m.isCoast && m.survivedFullHorizon && m.escapeProbeSurvived && (!tapMode || !m.endsHolding)) {
             score += 110.f;
         } else {
-            score -= static_cast<float>(m.clickCount) * 35.f;
+            score -= static_cast<float>(presses) * 35.f;
             if (m.minHoldTicks > 0u && m.minHoldTicks < 8u) {
                 score -= 120.f;
             }
             const float excessCps = std::max(0.f, m.localCps - 7.5f);
             score -= excessCps * 18.f;
+        }
+
+        if (tapMode) {
+            score -= std::min(320.f, static_cast<float>(m.idleHoldTicks) * 4.5f);
+            score -= static_cast<float>(m.autoJumpCount) * 180.f;
+            if (m.endsHolding) {
+                score -= 140.f;
+            }
         }
 
         return score;
@@ -239,18 +274,67 @@ namespace gdpp::core {
             return decision;
         }
 
+        std::vector<float> scores(options.size(), -1e30f);
         bool anySafe = false;
-        decision.bestIndex = 0;
-        decision.bestScore = -1e30f;
+
+        // Collect timed options sorted by offset to measure contiguous surviving clusters.
+        struct TimedEntry {
+            size_t idx = 0;
+            uint32_t offset = 0;
+            bool ok = false;
+        };
+        std::vector<TimedEntry> timed;
 
         for (size_t i = 0; i < options.size(); ++i) {
             auto const& opt = options[i];
             if (opt.survivedFullHorizon || opt.survivedTicks >= dangerThresholdTicks) {
                 anySafe = true;
             }
-            const float sc = scoreAnticipatoryRollout(opt);
-            if (sc > decision.bestScore) {
-                decision.bestScore = sc;
+            scores[i] = scoreAnticipatoryRollout(opt);
+            if (opt.isTimedAction) {
+                timed.push_back(TimedEntry{
+                    .idx = i,
+                    .offset = opt.timingOffsetTicks,
+                    .ok = (opt.survivedFullHorizon && opt.escapeProbeSurvived)
+                });
+            }
+        }
+
+        // Interior margin ("sweet spot") bonus across contiguous surviving timed clusters
+        if (timed.size() >= 3) {
+            std::sort(timed.begin(), timed.end(), [](TimedEntry const& a, TimedEntry const& b) {
+                return a.offset < b.offset;
+            });
+            size_t k = 0;
+            while (k < timed.size()) {
+                if (!timed[k].ok) {
+                    ++k;
+                    continue;
+                }
+                size_t end = k;
+                while (end + 1 < timed.size() && timed[end + 1].ok) {
+                    ++end;
+                }
+                const uint32_t clusterLo = timed[k].offset;
+                const uint32_t clusterHi = timed[end].offset;
+                for (size_t j = k; j <= end; ++j) {
+                    const uint32_t off = timed[j].offset;
+                    const uint32_t earlyMargin = off - clusterLo;
+                    const uint32_t lateMargin = clusterHi - off;
+                    const uint32_t balancedMargin = std::min(earlyMargin, lateMargin);
+                    const bool strictlyInterior = (earlyMargin > 0u && lateMargin > 0u);
+                    scores[timed[j].idx] += std::min(static_cast<float>(balancedMargin), 24.f) * 5.5f
+                        + (strictlyInterior ? 95.f : 0.f);
+                }
+                k = end + 1;
+            }
+        }
+
+        decision.bestIndex = 0;
+        decision.bestScore = scores[0];
+        for (size_t i = 1; i < scores.size(); ++i) {
+            if (scores[i] > decision.bestScore) {
+                decision.bestScore = scores[i];
                 decision.bestIndex = i;
             }
         }
@@ -261,13 +345,13 @@ namespace gdpp::core {
 
     char const* recoveryStrategyName(RecoveryStrategy s) noexcept {
         switch (s) {
+            case RecoveryStrategy::MidCenterTiming:  return "Mid 50%";
+            case RecoveryStrategy::MidEarlyTiming:   return "Mid 25%";
+            case RecoveryStrategy::MidLateTiming:    return "Mid 75%";
             case RecoveryStrategy::AimUpperCorridor: return "Aim Upper";
             case RecoveryStrategy::AimLowerCorridor: return "Aim Lower";
-            case RecoveryStrategy::DelayClickPlus8:  return "Delay +8t";
-            case RecoveryStrategy::EarlyClickMinus8: return "Early -8t";
             case RecoveryStrategy::ToggleOrbChoice:  return "Alt Orb";
-            case RecoveryStrategy::ShortHold:        return "Short Hold";
-            case RecoveryStrategy::LongHold:         return "Long Hold";
+            case RecoveryStrategy::SustainedHold:    return "Hold Arc";
             default:                                 return "Retry";
         }
     }

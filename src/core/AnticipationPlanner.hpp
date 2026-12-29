@@ -60,6 +60,10 @@ namespace gdpp::core {
         float m_fallbackY = 105.f;
     };
 
+    /// @brief Samples deduplicated sorted timing offsets across `[earliestTick, latestTick]`
+    /// covering 0% (early), 25% (mid-early), 50% (center), 75% (mid-late), and 100% (late).
+    [[nodiscard]] std::vector<uint32_t> sampleInteriorTimings(uint32_t earliestTick, uint32_t latestTick);
+
     /// @brief Evaluation metrics for a multi-step anticipatory rollout.
     struct AnticipatoryRolloutMetrics {
         uint32_t survivedTicks = 0;
@@ -77,7 +81,16 @@ namespace gdpp::core {
         bool escapeProbeSurvived = true;
         float escapeProbeClearance = 40.f;
         bool isCoast = false;
-        uint32_t clickCount = 0;
+        uint32_t clickCount = 0;       // Legacy alias (kept for compatibility; pressCount preferred)
+        uint32_t pressCount = 0;       // Distinct PRESS events ONLY (never penalizes releasing!)
+        bool isReleaseToNeutral = false;
+        bool endsHolding = false;
+        bool isDiscreteMode = false;   // Cube, Ball, UFO, Spider
+        bool isRobotMode = false;
+        uint32_t idleHoldTicks = 0;    // Airborne/lingering hold ticks not serving an orb buffer or Robot ascent
+        uint32_t autoJumpCount = 0;    // Holding continuously across a landing to auto-jump
+        bool isTimedAction = false;    // True for sampled timing offsets in a multi-point timing family
+        uint32_t timingOffsetTicks = 0;
         uint16_t minHoldTicks = 12;
         float localCps = 0.f;
     };
@@ -100,14 +113,15 @@ namespace gdpp::core {
     ) noexcept;
 
     /// @brief Distinct recovery strategies exhausted on a checkpoint before popping further back.
+    /// Explicitly tests intermediate timings (50% / 25% / 75%) before extreme corridors/holds.
     enum class RecoveryStrategy : uint8_t {
-        AimUpperCorridor = 0,
-        AimLowerCorridor = 1,
-        DelayClickPlus8  = 2,
-        EarlyClickMinus8 = 3,
-        ToggleOrbChoice  = 4,
-        ShortHold        = 5,
-        LongHold         = 6,
+        MidCenterTiming  = 0,
+        MidEarlyTiming   = 1,
+        MidLateTiming    = 2,
+        AimUpperCorridor = 3,
+        AimLowerCorridor = 4,
+        ToggleOrbChoice  = 5,
+        SustainedHold    = 6,
         Count            = 7
     };
 
@@ -134,7 +148,7 @@ namespace gdpp::core {
         uint32_t checkpointId = 0;
         uint32_t checkpointTick = 0;
         float checkpointProgressPct = 0.f;
-        RecoveryStrategy strategy = RecoveryStrategy::AimUpperCorridor;
+        RecoveryStrategy strategy = RecoveryStrategy::MidCenterTiming;
         uint8_t branchNumber = 1;
         uint8_t totalBranches = static_cast<uint8_t>(RecoveryStrategy::Count);
         bool useFastForwardFromStart = false;

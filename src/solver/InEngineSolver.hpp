@@ -163,10 +163,13 @@ namespace gdpp::solver {
         struct CandidatePlan {
             std::vector<TransitionOffset> transitions;
             bool isCoast = false;
+            bool isReleaseToNeutral = false;
+            bool isTimedAction = false;
+            uint32_t timingOffsetTicks = 0;
             bool closedLoopCorridorSteer = false; // For Ship/Wave/Swing piecewise steering
             bool skipOrbs = false;
             float targetYBias = 0.f;
-            uint32_t clickCount = 0;
+            uint32_t pressCount = 0;
             uint16_t minHoldTicks = 0;
             std::string label;
         };
