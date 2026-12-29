@@ -216,13 +216,23 @@ namespace gdpp::solver {
             m_decisionLabel->setColor(decisionColor(state.decisionText));
         }
         if (m_statsLabel) {
-            m_statsLabel->setString(fmt::format(
-                "{}  |  Clicks: {}  |  Backtracks: {}  |  {:.1f}s",
-                state.lookaheadText,
-                state.clickCount,
-                state.backtrackCount,
-                state.elapsedSec
-            ).c_str());
+            if (!state.branchText.empty()) {
+                m_statsLabel->setString(fmt::format(
+                    "{}  |  BT: {} ({})  |  {:.1f}s",
+                    state.lookaheadText,
+                    state.backtrackCount,
+                    state.branchText,
+                    state.elapsedSec
+                ).c_str());
+            } else {
+                m_statsLabel->setString(fmt::format(
+                    "{}  |  Clicks: {}  |  BT: {}  |  {:.1f}s",
+                    state.lookaheadText,
+                    state.clickCount,
+                    state.backtrackCount,
+                    state.elapsedSec
+                ).c_str());
+            }
         }
         if (m_savePartialBtn) {
             m_savePartialBtn->setEnabled(state.allowSavePartial);

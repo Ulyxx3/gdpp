@@ -1,5 +1,6 @@
 #include "TestFramework.hpp"
 
+#include "core/AnticipationPlanner.hpp"
 #include "core/LevelData.hpp"
 #include "core/PathProvider.hpp"
 #include "core/PhysicsSim.hpp"
@@ -301,4 +302,117 @@ GDPP_TEST(LookaheadTriggersBacktrackWhenAllOptionsDieSoon) {
     auto d = selectBestLookaheadOption(options, 28);
     EXPECT_TRUE(d.allOptionsDieSoon);
     EXPECT_EQ(d.bestIndex, 1u);
+}
+
+GDPP_TEST(AnticipationCorridorAlignsBeforePinchPoint) {
+    // Open corridor initially, then a tight upper opening [210, 270] at x = 500..560
+    std::vector<CorridorObstacle> obs = {
+        {.minX = 500.f, .minY = 0.f,   .maxX = 560.f, .maxY = 200.f, .isHazard = true},
+        {.minX = 500.f, .minY = 280.f, .maxX = 560.f, .maxY = 360.f, .isHazard = true},
+    };
+    CorridorPlanner planner;
+    planner.compute(/*playerX=*/0.f, /*playerY=*/100.f, /*speed=*/311.58f, obs, 15.f, 360.f);
+    EXPECT_TRUE(!planner.slices().empty());
+
+    // TargetY at the pinch (x = 530) should be right inside [210, 270] (~240)
+    float atPinch = planner.sampleTargetY(530.f);
+    EXPECT_TRUE(atPinch >= 210.f && atPinch <= 270.f);
+    // And earlier slice (x = 390) should already be ramping UP toward the upper pinch point!
+    float beforePinch = planner.sampleTargetY(390.f);
+    float farBefore = planner.sampleTargetY(90.f);
+    EXPECT_TRUE(beforePinch > farBefore + 15.f);
+    EXPECT_TRUE(beforePinch < atPinch);
+}
+
+GDPP_TEST(AnticipationTrapAvoidsGreedyCorner) {
+    // Option 0: greedy jump clears obstacle 1, survives full horizon, BUT ends boxed in (escapeProbeSurvived=false).
+    // Option 1: aligned path clears obstacle 1, stays on targetY, and retains full escape margin ahead.
+    std::vector<AnticipatoryRolloutMetrics> options = {
+        {
+            .survivedTicks = 300,
+            .horizonTicks = 300,
+            .survivedFullHorizon = true,
+            .startX = 100.f,
+            .maxX = 480.f,
+            .endX = 480.f,
+            .endY = 280.f,
+            .endVy = 6.0f,
+            .targetYAtEnd = 140.f,
+            .nextTargetY = 120.f,
+            .gapHeightAtEnd = 80.f,
+            .minRedClearance = 18.f,
+            .escapeProbeSurvived = false,
+            .escapeProbeClearance = 0.f,
+            .isCoast = true
+        },
+        {
+            .survivedTicks = 300,
+            .horizonTicks = 300,
+            .survivedFullHorizon = true,
+            .startX = 100.f,
+            .maxX = 480.f,
+            .endX = 480.f,
+            .endY = 142.f,
+            .endVy = -0.5f,
+            .targetYAtEnd = 140.f,
+            .nextTargetY = 120.f,
+            .gapHeightAtEnd = 80.f,
+            .minRedClearance = 22.f,
+            .escapeProbeSurvived = true,
+            .escapeProbeClearance = 28.f,
+            .isCoast = false,
+            .clickCount = 1,
+            .minHoldTicks = 14
+        }
+    };
+    auto d = selectBestAnticipatoryOption(options, 32);
+    EXPECT_EQ(d.bestIndex, 1u);
+    EXPECT_FALSE(d.allOptionsDieSoon);
+}
+
+GDPP_TEST(BacktrackControllerExhaustsAllStrategiesBeforePoppingAndCapsPerFrame) {
+    BacktrackController bt;
+    EXPECT_TRUE(bt.shouldSaveCheckpoint(200, false));
+    uint32_t c1 = bt.pushCheckpoint(200, 10.f);
+
+    // Too close without major transition -> rejected (stops 30-tick spam checkpoints)
+    EXPECT_FALSE(bt.shouldSaveCheckpoint(250, false));
+    // Meaningful spacing -> accepted
+    EXPECT_TRUE(bt.shouldSaveCheckpoint(400, false));
+    uint32_t c2 = bt.pushCheckpoint(400, 20.f);
+    EXPECT_EQ(bt.stackSize(), 2u);
+
+    // 1. Frame rate-limit: two calls on renderFrameIndex=1 -> 2nd is RateLimitedThisFrame!
+    auto d1 = bt.requestBacktrack(/*renderFrameIndex=*/1, /*ticksSurvived=*/50);
+    EXPECT_EQ(d1.kind, BacktrackResultKind::TryStrategyOnCheckpoint);
+    EXPECT_EQ(d1.checkpointId, c2);
+    EXPECT_EQ(d1.branchNumber, 1u);
+
+    auto blocked = bt.requestBacktrack(/*renderFrameIndex=*/1, /*ticksSurvived=*/50);
+    EXPECT_EQ(blocked.kind, BacktrackResultKind::RateLimitedThisFrame);
+
+    // 2. Two rapid deaths (<15t) escalate c2 to exact 0% fast-forward fallback!
+    auto d2 = bt.requestBacktrack(2, 5);
+    EXPECT_EQ(d2.checkpointId, c2);
+    EXPECT_EQ(d2.branchNumber, 2u);
+    EXPECT_FALSE(d2.useFastForwardFromStart);
+
+    auto d3 = bt.requestBacktrack(3, 4);
+    EXPECT_EQ(d3.checkpointId, c2);
+    EXPECT_EQ(d3.branchNumber, 3u);
+    EXPECT_TRUE(d3.useFastForwardFromStart);
+
+    // 3. Exhaust remaining strategies 4..7 on c2 BEFORE stepping back to c1!
+    for (uint8_t expected = 4; expected <= 7; ++expected) {
+        auto dn = bt.requestBacktrack(expected, 40);
+        EXPECT_EQ(dn.kind, BacktrackResultKind::TryStrategyOnCheckpoint);
+        EXPECT_EQ(dn.checkpointId, c2);
+        EXPECT_EQ(dn.branchNumber, expected);
+    }
+
+    // Now c2 is fully exhausted -> steps back to c1!
+    auto backToC1 = bt.requestBacktrack(10, 40);
+    EXPECT_EQ(backToC1.kind, BacktrackResultKind::TryStrategyOnCheckpoint);
+    EXPECT_EQ(backToC1.checkpointId, c1);
+    EXPECT_EQ(backToC1.branchNumber, 1u);
 }

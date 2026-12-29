@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/AnticipationPlanner.hpp"
 #include "core/RouteHumanizer.hpp"
 #include "core/SessionManager.hpp"
 #include "core/Types.hpp"
@@ -18,6 +19,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -27,6 +29,7 @@ namespace gdpp::solver {
         Idle,
         Init,
         FastForwardSeed,
+        RewindingFastForward, // Deterministic 0%->targetTick fast-forward for exact 2.2 triggers
         Solving,
         Pruning,
         CenteringWindows,
@@ -50,11 +53,21 @@ namespace gdpp::solver {
         std::string label;
     };
 
-    /// @brief `ShowTrajectory`-powered Predictive Lookahead Route Solver & Exact Window Analyzer
-    /// running live inside `PlayLayer`. Uses cloned ghost `PlayerObject`s (matching `eclipse_ulyx`'s
-    /// `ShowTrajectory.cpp`) to project Hold / Release / Click / Orb trajectories ahead of the player,
-    /// commits the best surviving human action in real time, and falls back to `CheckpointObject`
-    /// backtracking whenever all immediate options hit a trap.
+    /// @brief Upcoming corridor pinch/portal marker drawn on the live scan overlay.
+    struct CorridorPinchMarker {
+        float x = 0.f;
+        float safeYMin = 15.f;
+        float safeYMax = 300.f;
+        bool hasPortal = false;
+    };
+
+    /// @brief Anticipatory `ShowTrajectory`-powered Route Solver & Exact Window Analyzer running
+    /// live inside `PlayLayer`. Combines:
+    ///   1. Exact GD 2.2 trigger rewind (`m_checkpointArray` + `PlayLayer::resetLevel()` +
+    ///      automatic 0% fast-forward fallback for exotic Spawn/Move trigger loops)
+    ///   2. Non-cascading strategy-queue backtracking (1 restore/frame, 7 distinct strategies/CP)
+    ///   3. Long-range safe corridor planning (450–900u ahead) + multi-step rollouts with
+    ///      escape-margin probes so the bot never paints itself into corners.
     class InEngineSolver {
     public:
         using FinishCallback = std::function<void(bool completedScan, bool openEditor)>;
@@ -75,7 +88,7 @@ namespace gdpp::solver {
         );
 
         /// @brief Releases all `Ref<CheckpointObject>` handles and nulls ghost players before teardown.
-        void shutdown();
+        void shutdown(PlayLayer* pl = nullptr);
 
         void requestSavePartial();
         void requestCancel();
@@ -119,6 +132,12 @@ namespace gdpp::solver {
         [[nodiscard]] std::deque<cocos2d::CCPoint> const& recentClickMarkers() const noexcept {
             return m_recentClickMarkers;
         }
+        [[nodiscard]] std::vector<cocos2d::CCPoint> const& corridorGuidePoints() const noexcept {
+            return m_corridorGuidePoints;
+        }
+        [[nodiscard]] std::vector<CorridorPinchMarker> const& corridorPinches() const noexcept {
+            return m_corridorPinches;
+        }
 
     private:
         struct SavedCheckpoint {
@@ -131,10 +150,9 @@ namespace gdpp::solver {
             bool holdingP2 = false;
         };
 
-        struct BacktrackPoint {
+        struct StoredBacktrackData {
             SavedCheckpoint cp;
-            size_t inputPrefixLen = 0;
-            uint8_t nextAltIdx = 0;
+            std::vector<gdpp::core::TickInput> prefixInputs;
         };
 
         struct TransitionOffset {
@@ -143,10 +161,13 @@ namespace gdpp::solver {
         };
 
         struct CandidatePlan {
-            gdpp::core::LookaheadActionKind kind = gdpp::core::LookaheadActionKind::Coast;
             std::vector<TransitionOffset> transitions;
-            bool changesHoldState = false;
-            uint16_t holdDurationTicks = 0;
+            bool isCoast = false;
+            bool closedLoopCorridorSteer = false; // For Ship/Wave/Swing piecewise steering
+            bool skipOrbs = false;
+            float targetYBias = 0.f;
+            uint32_t clickCount = 0;
+            uint16_t minHoldTicks = 0;
             std::string label;
         };
 
@@ -158,11 +179,18 @@ namespace gdpp::solver {
             float playerX = 0.f;
             float playerY = 15.f;
             float speedMult = 1.f;
+            float speedUnitsPerSec = 311.58f;
             bool hasUpcomingOrb = false;
             float nextOrbX = 0.f;
             float nextOrbY = 0.f;
             bool nextOrbIsDash = false;
             bool hasUpcomingPortal = false;
+            bool hasPinchSoon = false;
+        };
+
+        struct RolloutOutcome {
+            PredictedArc arc;
+            gdpp::core::AnticipatoryRolloutMetrics metrics;
         };
 
         void ensureGhostPlayers(PlayLayer* pl);
@@ -171,28 +199,34 @@ namespace gdpp::solver {
         void restoreCheckpoint(PlayLayer* pl, SavedCheckpoint const& cp);
         void syncHoldState(PlayLayer* pl, bool holdP1, bool holdP2);
         void setActivePlayback(std::vector<gdpp::core::TickInput> const& inputs, uint32_t startTick);
-        void releaseAllCheckpoints();
+        void releaseAllCheckpoints(PlayLayer* pl = nullptr);
         void refreshOverlay(PlayLayer* pl);
 
+        void buildCorridorAhead(PlayLayer* pl, SensorInfo const& sensor);
         [[nodiscard]] SensorInfo senseUpcoming(PlayLayer* pl) const;
-        [[nodiscard]] PredictedArc rolloutCandidate(
+        [[nodiscard]] RolloutOutcome rolloutCandidate(
             PlayLayer* pl,
             CandidatePlan const& plan,
             uint32_t horizonTicks,
-            float& outMinRedClearance,
-            float& outMaxX
+            float curCps
         );
-        [[nodiscard]] std::vector<CandidatePlan> buildLookaheadCandidates(
+        [[nodiscard]] std::vector<CandidatePlan> buildAnticipatoryCandidates(
             SensorInfo const& sensor,
             bool currentlyHolding,
             bool coastDied,
             uint32_t coastDeathStep
         ) const;
-        void commitDecisionPlan(uint32_t currentTick, CandidatePlan const& plan);
-        bool tryBacktrack(PlayLayer* pl);
+        void commitDecisionPlan(uint32_t currentTick, CandidatePlan const& plan, bool currentlyHolding);
+        bool tryBacktrack(PlayLayer* pl, uint32_t currentTick);
+        void applyRecoveryStrategyToInputs(
+            gdpp::core::RecoveryStrategy strategy,
+            uint32_t baseTick,
+            bool cpHoldingP1
+        );
 
         void runInitStep(PlayLayer* pl);
         void runFastForwardSeedStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
+        void runRewindingFastForwardStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runSolvingStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runPruneStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runCenterWindowStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
@@ -230,14 +264,25 @@ namespace gdpp::solver {
         bool m_liveHoldingP1 = false;
         bool m_liveHoldingP2 = false;
 
-        // Stage 1: Live Predictive Lookahead + Backtracking state
+        // Long-range corridor planning & live visual anticipation
+        gdpp::core::CorridorPlanner m_corridorPlanner;
+        std::vector<cocos2d::CCPoint> m_corridorGuidePoints;
+        std::vector<CorridorPinchMarker> m_corridorPinches;
+
+        // Non-cascading strategy-queue backtracking
+        gdpp::core::BacktrackController m_btController;
+        std::unordered_map<uint32_t, StoredBacktrackData> m_btCheckpoints;
+        uint64_t m_renderFrameIndex = 0;
+        uint32_t m_lastRestoreTick = 0;
+        uint32_t m_rewindTargetTick = 0;
+        uint32_t m_strategyBiasUntilTick = 0;
+        float m_activeTargetYBias = 0.f;
+        bool m_activeSkipOrbsBias = false;
+        std::string m_activeBranchText;
+
+        // Stage 1 solving state
         std::vector<gdpp::core::TickInput> m_liveInputs;
-        std::vector<BacktrackPoint> m_backtrackStack;
-        uint32_t m_lastCheckpointTick = 0;
         uint32_t m_nextDecisionTick = 0;
-        uint32_t m_lastDecisionTick = 0;
-        uint32_t m_backtrackCount = 0;
-        uint32_t m_totalRetries = 0;
         float m_bestX = 0.f;
         float m_levelLengthX = 1.f;
         std::vector<gdpp::core::TickInput> m_bestInputs;

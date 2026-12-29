@@ -11,6 +11,7 @@ namespace gdpp::solver {
         std::string stageText;
         std::string decisionText = "INIT";
         std::string lookaheadText = "LA: --";
+        std::string branchText;
         float progressPct = 0.f; // 0..100
         double elapsedSec = 0.0;
         uint32_t clickCount = 0;

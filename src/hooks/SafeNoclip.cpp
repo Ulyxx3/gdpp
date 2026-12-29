@@ -613,8 +613,25 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             drawPlayer(m_player2);
         }
 
-        // Live predicted future trajectories (ShowTrajectory-style) during In-Engine Scan!
+        // Live predicted future trajectories + anticipated safe corridor (ShowTrajectory-style) during Scan!
         if (isScanMode && trajNode && m_fields->m_solver) {
+            // Dashed translucent cyan corridor guide line (targetY(x) 1-2s ahead)
+            auto const& guide = m_fields->m_solver->corridorGuidePoints();
+            for (size_t i = 1; i < guide.size(); ++i) {
+                if ((i % 2) == 1) {
+                    trajNode->drawSegment(guide[i - 1], guide[i], 0.85f, {0.18f, 0.92f, 1.0f, 0.72f});
+                }
+            }
+            // Pinch / portal vertical opening brackets
+            for (auto const& pm : m_fields->m_solver->corridorPinches()) {
+                ccColor4F col = pm.hasPortal
+                    ? ccColor4F{1.0f, 0.82f, 0.18f, 0.88f}
+                    : ccColor4F{0.18f, 0.92f, 1.0f, 0.62f};
+                trajNode->drawSegment({pm.x, pm.safeYMin}, {pm.x, pm.safeYMax}, 0.65f, col);
+                trajNode->drawSegment({pm.x - 5.f, pm.safeYMin}, {pm.x + 5.f, pm.safeYMin}, 0.65f, col);
+                trajNode->drawSegment({pm.x - 5.f, pm.safeYMax}, {pm.x + 5.f, pm.safeYMax}, 0.65f, col);
+            }
+
             auto const& arcs = m_fields->m_solver->lastPredictedArcs();
             // Draw rejected/alternative arcs first so chosen surviving arc stands out on top.
             for (int pass = 0; pass < 2; ++pass) {
@@ -1217,7 +1234,10 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             if (g_activeSolver == m_fields->m_solver.get()) {
                 g_activeSolver = nullptr;
             }
-            m_fields->m_solver->shutdown();
+            if (m_checkpointArray) {
+                m_checkpointArray->removeAllObjects();
+            }
+            m_fields->m_solver->shutdown(this);
             m_fields->m_solver.reset();
         }
         restoreAudioAfterScan();

@@ -22,16 +22,13 @@ namespace gdpp::solver {
 
     namespace {
         constexpr float FIXED_DT = 1.f / static_cast<float>(gdpp::core::PHYSICS_TPS);
-        constexpr uint32_t LOOKAHEAD_HORIZON_TICKS = 150u; // ~0.62s real-time ahead
-        constexpr uint32_t CHECKPOINT_STRIDE_TICKS = 72u;  // ~0.30s backtrack checkpoint spacing
-        constexpr size_t MAX_BACKTRACK_CHECKPOINTS = 24u;
-        constexpr uint32_t DECISION_COAST_INTERVAL = 4u;
+        constexpr uint32_t ANTICIPATION_HORIZON_TICKS = 288u; // ~1.2s multi-step lookahead
+        constexpr uint32_t DECISION_COAST_INTERVAL = 6u;
         constexpr uint32_t PRUNE_MILESTONE_STRIDE = 480u;
         constexpr uint32_t PRUNE_HORIZON_TICKS = 720u;
         constexpr uint32_t WINDOW_HORIZON_TICKS = 360u;
         constexpr uint16_t WINDOW_MAX_PERTURB_TICKS = 32u;
         constexpr size_t MAX_RECENT_CLICK_MARKERS = 64u;
-        constexpr uint32_t MAX_TOTAL_RETRIES = 600u;
 
         gdpp::core::PlayerMode detectMode(PlayerObject* p) noexcept {
             if (!p) return gdpp::core::PlayerMode::Cube;
@@ -65,6 +62,14 @@ namespace gdpp::solver {
             if (!pl) return 1000.f;
             if (pl->m_levelLength > 10.f) return pl->m_levelLength;
             return 1000.f;
+        }
+
+        float speedUnitsFromMult(float speedMult) noexcept {
+            if (speedMult <= 0.6f) return 251.16f;
+            if (speedMult <= 1.4f) return 311.58f;
+            if (speedMult <= 2.4f) return 387.425f;
+            if (speedMult <= 3.4f) return 468.00f;
+            return 576.00f;
         }
 
         float objectRadiusOf(GameObject const* obj) noexcept {
@@ -131,7 +136,7 @@ namespace gdpp::solver {
         ScanOverlayLayer* overlay,
         FinishCallback onFinish
     ) {
-        this->shutdown();
+        this->shutdown(pl);
 
         m_request = std::move(request);
         m_request.seedInputs = gdpp::core::sanitizeTickInputs(std::move(m_request.seedInputs));
@@ -155,33 +160,35 @@ namespace gdpp::solver {
         m_finishedFired = false;
         m_speedMode = SolverSpeedMode::Fast4x;
         m_showHitboxes = true;
-        m_backtrackCount = 0;
-        m_totalRetries = 0;
+        m_renderFrameIndex = 0;
+        m_lastRestoreTick = 0;
+        m_rewindTargetTick = 0;
+        m_strategyBiasUntilTick = 0;
+        m_activeTargetYBias = 0.f;
+        m_activeSkipOrbsBias = false;
+        m_activeBranchText.clear();
         m_bestX = 0.f;
-        m_lastCheckpointTick = 0;
         m_nextDecisionTick = 0;
-        m_lastDecisionTick = 0;
         m_currentDecisionText = "INIT";
         m_lastLookaheadText = "LA: --";
         m_stage = SolverStage::Init;
 
         log::info(
-            "InEngineSolver (ShowTrajectory Lookahead) started: level={} (analyzeOnly={}, startFromTick={}, seeds={})",
+            "InEngineSolver (Anticipatory + Trigger-Exact Rewind) started: level={} (analyzeOnly={}, startFromTick={})",
             m_request.levelId,
             m_request.analyzeOnly,
-            m_request.startFromTick,
-            m_request.seedInputs.size()
+            m_request.startFromTick
         );
     }
 
-    void InEngineSolver::shutdown() {
+    void InEngineSolver::shutdown(PlayLayer* pl) {
         s_isStepping = false;
         s_isPredicting = false;
         m_stage = SolverStage::Idle;
         m_overlay = nullptr;
         m_simPlayer1 = nullptr;
         m_simPlayer2 = nullptr;
-        this->releaseAllCheckpoints();
+        this->releaseAllCheckpoints(pl);
         m_playbackInputs.clear();
         m_liveInputs.clear();
         m_bestInputs.clear();
@@ -193,10 +200,17 @@ namespace gdpp::solver {
         m_capturedObjects.clear();
         m_lastPredictedArcs.clear();
         m_recentClickMarkers.clear();
+        m_corridorGuidePoints.clear();
+        m_corridorPinches.clear();
+        m_corridorPlanner.clear();
     }
 
-    void InEngineSolver::releaseAllCheckpoints() {
-        m_backtrackStack.clear();
+    void InEngineSolver::releaseAllCheckpoints(PlayLayer* pl) {
+        if (pl && pl->m_checkpointArray) {
+            pl->m_checkpointArray->removeAllObjects();
+        }
+        m_btController.clear();
+        m_btCheckpoints.clear();
         m_milestones.clear();
         m_fineCps.clear();
     }
@@ -297,7 +311,7 @@ namespace gdpp::solver {
         SavedCheckpoint sc;
         if (!pl) return sc;
         const uint32_t curTick = currentTickOf(pl);
-        if (curTick == 0u) return sc;
+        if (curTick < 2u) return sc;
 
         s_isStepping = true;
         auto* cp = pl->createCheckpoint();
@@ -341,14 +355,30 @@ namespace gdpp::solver {
         m_liveHoldingP2 = holdP2;
     }
 
+    // CRITICAL FIX #1: NEVER call bare loadFromCheckpoint() without resetting Move/Toggle/Spawn triggers!
+    // Place ONLY target CheckpointObject into m_checkpointArray and run GD's real resetLevel() pipeline,
+    // followed by BotPracticeFix physics restoration + explicit hold-state sync.
     void InEngineSolver::restoreCheckpoint(PlayLayer* pl, SavedCheckpoint const& cp) {
         if (!pl) return;
         s_isStepping = true;
         if (cp.tick == 0u || !cp.gdCp) {
+            if (pl->m_checkpointArray) {
+                pl->m_checkpointArray->removeAllObjects();
+            }
             pl->resetLevelFromStart();
             this->syncHoldState(pl, false, false);
         } else {
-            pl->loadFromCheckpoint(cp.gdCp);
+            if (cp.gdCp->m_physicalCheckpointObject) {
+                cp.gdCp->m_physicalCheckpointObject->setVisible(false);
+                cp.gdCp->m_physicalCheckpointObject->removeFromParent();
+            }
+            if (pl->m_checkpointArray) {
+                pl->m_checkpointArray->removeAllObjects();
+                pl->m_checkpointArray->addObject(cp.gdCp);
+            }
+            // resetLevel() rewinds ALL GameObject transforms, Move/Rotate/Toggle/Spawn triggers,
+            // and GJEffectManager cleanly, then invokes loadFromCheckpoint(cp.gdCp)!
+            pl->resetLevel();
             cp.fixData.apply(
                 pl->m_player1,
                 pl->m_gameState.m_isDualMode ? pl->m_player2 : nullptr,
@@ -359,6 +389,7 @@ namespace gdpp::solver {
         s_isStepping = false;
         m_branchDied = false;
         m_branchCompleted = false;
+        m_lastRestoreTick = cp.tick;
     }
 
     void InEngineSolver::setActivePlayback(
@@ -387,6 +418,7 @@ namespace gdpp::solver {
         info.playerX = p1->getPositionX();
         info.playerY = p1->getPositionY();
         info.speedMult = std::max(0.5f, static_cast<float>(p1->m_playerSpeed));
+        info.speedUnitsPerSec = speedUnitsFromMult(info.speedMult);
 
         float nearestOrbDist = std::numeric_limits<float>::max();
         const int32_t secCount = pl->m_sections.empty() ? 0 : static_cast<int32_t>(pl->m_sections.size());
@@ -407,7 +439,7 @@ namespace gdpp::solver {
                     }
                     const float ox = obj->getPositionX();
                     const float oy = obj->getPositionY();
-                    if (ox < info.playerX - 10.f || ox > info.playerX + 190.f) {
+                    if (ox < info.playerX - 10.f || ox > info.playerX + 260.f) {
                         continue;
                     }
                     auto cls = gdpp::core::classifyObject(obj->m_objectID);
@@ -430,28 +462,124 @@ namespace gdpp::solver {
         return info;
     }
 
-    PredictedArc InEngineSolver::rolloutCandidate(
+    void InEngineSolver::buildCorridorAhead(PlayLayer* pl, SensorInfo const& sensor) {
+        m_corridorGuidePoints.clear();
+        m_corridorPinches.clear();
+        if (!pl || !pl->m_player1) return;
+
+        const float lookaheadDist = std::clamp(std::max(450.f, sensor.speedUnitsPerSec * 1.8f), 450.f, 900.f);
+        std::vector<gdpp::core::CorridorObstacle> obstacles;
+
+        float minFloorY = 15.f;
+        float maxCeilY = std::max(360.f, sensor.playerY + 210.f);
+
+        const int32_t secCount = pl->m_sections.empty() ? 0 : static_cast<int32_t>(pl->m_sections.size());
+        for (int32_t i = std::max(0, pl->m_leftSectionIndex);
+             i <= pl->m_rightSectionIndex && i < secCount; ++i) {
+            auto* leftSec = pl->m_sections[i];
+            if (!leftSec) continue;
+            const int32_t leftSize = static_cast<int32_t>(leftSec->size());
+            for (int32_t j = std::max(0, pl->m_bottomSectionIndex);
+                 j <= pl->m_topSectionIndex && j < leftSize; ++j) {
+                auto* sec = leftSec->at(j);
+                if (!sec) continue;
+                const int32_t sz = pl->m_sectionSizes[i]->at(j);
+                for (int32_t k = 0; k < sz; ++k) {
+                    auto* obj = sec->at(k);
+                    if (!obj || !obj->m_isActivated || obj->m_isGroupDisabled || obj == pl->m_anticheatSpike) {
+                        continue;
+                    }
+                    const float ox = obj->getPositionX();
+                    if (ox < sensor.playerX - 20.f || ox > sensor.playerX + lookaheadDist + 40.f) {
+                        continue;
+                    }
+                    auto r = obj->getObjectRect();
+                    auto cls = gdpp::core::classifyObject(obj->m_objectID);
+
+                    gdpp::core::CorridorObstacle ob;
+                    ob.minX = r.getMinX();
+                    ob.minY = r.getMinY();
+                    ob.maxX = r.getMaxX();
+                    ob.maxY = r.getMaxY();
+                    ob.centerY = obj->getPositionY();
+
+                    if (obj->m_objectType == GameObjectType::Hazard ||
+                        obj->m_objectType == GameObjectType::AnimatedHazard) {
+                        ob.isHazard = true;
+                        if (float rad = objectRadiusOf(obj); rad > 0.f) {
+                            ob.minX = ox - rad;
+                            ob.maxX = ox + rad;
+                            ob.minY = ob.centerY - rad;
+                            ob.maxY = ob.centerY + rad;
+                        }
+                    } else if (obj->m_objectType == GameObjectType::Solid) {
+                        ob.isSolid = true;
+                        ob.isPassable = obj->m_isPassable;
+                    } else if (cls.category == gdpp::core::ObjectCategory::Portal) {
+                        ob.isPortal = true;
+                    } else if (cls.category == gdpp::core::ObjectCategory::Orb) {
+                        ob.isOrb = true;
+                    } else if (cls.category == gdpp::core::ObjectCategory::Pad) {
+                        ob.isPad = true;
+                    } else {
+                        continue;
+                    }
+                    obstacles.push_back(ob);
+                }
+            }
+        }
+
+        m_corridorPlanner.compute(
+            sensor.playerX,
+            sensor.playerY,
+            sensor.speedUnitsPerSec,
+            obstacles,
+            minFloorY,
+            maxCeilY
+        );
+
+        auto const& slices = m_corridorPlanner.slices();
+        m_corridorGuidePoints.reserve(slices.size() + 1u);
+        m_corridorGuidePoints.push_back({sensor.playerX, sensor.playerY});
+        for (auto const& s : slices) {
+            m_corridorGuidePoints.push_back({s.x, s.targetY});
+            if (s.isPinchPoint || s.hasPortal) {
+                m_corridorPinches.push_back(CorridorPinchMarker{
+                    .x = s.x,
+                    .safeYMin = s.safeYMin,
+                    .safeYMax = s.safeYMax,
+                    .hasPortal = s.hasPortal
+                });
+            }
+        }
+    }
+
+    InEngineSolver::RolloutOutcome InEngineSolver::rolloutCandidate(
         PlayLayer* pl,
         CandidatePlan const& plan,
         uint32_t horizonTicks,
-        float& outMinRedClearance,
-        float& outMaxX
+        float curCps
     ) {
-        PredictedArc arc;
-        arc.label = plan.label;
-        outMinRedClearance = 60.f;
-        outMaxX = pl && pl->m_player1 ? pl->m_player1->getPositionX() : 0.f;
+        RolloutOutcome out;
+        out.arc.label = plan.label;
+        out.metrics.horizonTicks = horizonTicks;
+        out.metrics.isCoast = plan.isCoast;
+        out.metrics.clickCount = plan.clickCount;
+        out.metrics.minHoldTicks = plan.minHoldTicks;
+        out.metrics.localCps = curCps + (plan.clickCount > 0 ? static_cast<float>(plan.clickCount) : 0.f);
 
         if (!pl || !pl->m_player1 || !m_simPlayer1) {
-            return arc;
+            return out;
         }
 
         auto* base = pl->m_player1;
         auto* sim = m_simPlayer1;
         const float timeWarp = std::max(0.05f, static_cast<float>(pl->m_gameState.m_timeWarp));
         const float stepDt = s_lastPlayerUpdateDt / timeWarp;
+        out.metrics.startX = base->getPositionX();
+        out.metrics.maxX = out.metrics.startX;
+        float minRedClear = 60.f;
 
-        // Clone exact physics state (matches eclipse_ulyx ShowTrajectory.cpp + BotPlayerCheckpoint)
         s_isPredicting = true;
         sim->setVisible(false);
         sim->copyAttributes(base);
@@ -469,10 +597,11 @@ namespace gdpp::solver {
         bool simHolding = m_liveHoldingP1;
         size_t trIdx = 0;
         std::unordered_set<GameObject*> usedObjects;
-        arc.points.reserve(horizonTicks / 2u + 2u);
-        arc.points.push_back(sim->getPosition());
+        out.arc.points.reserve(horizonTicks / 3u + 2u);
+        out.arc.points.push_back(sim->getPosition());
 
         const int32_t secCount = pl->m_sections.empty() ? 0 : static_cast<int32_t>(pl->m_sections.size());
+        const uint32_t steerStartStep = plan.closedLoopCorridorSteer ? 16u : horizonTicks;
 
         for (uint32_t step = 0; step < horizonTicks; ++step) {
             while (trIdx < plan.transitions.size() && plan.transitions[trIdx].offsetTicks <= step) {
@@ -484,18 +613,29 @@ namespace gdpp::solver {
                 }
             }
 
+            // Closed-loop corridor-tracking steering for Ship/Wave/Swing in multi-step lookahead
+            if (plan.closedLoopCorridorSteer && step >= steerStartStep && (step % 4u) == 0u) {
+                const CCPoint sp = sim->getPosition();
+                const float desiredY = m_corridorPlanner.sampleTargetY(sp.x + 90.f) + plan.targetYBias;
+                const bool wantUp = (sp.y < desiredY - 3.f) != sim->m_isUpsideDown;
+                if (wantUp != simHolding) {
+                    simHolding = wantUp;
+                    wantUp ? sim->pushButton(PlayerButton::Jump) : sim->releaseButton(PlayerButton::Jump);
+                }
+            }
+
             resetCollisionLog(sim);
             pl->checkCollisions(sim, stepDt, false);
 
             if (m_predDied) {
-                arc.died = true;
-                arc.deathPos = sim->getPosition();
-                arc.survivedTicks = step;
-                arc.points.push_back(arc.deathPos);
+                out.arc.died = true;
+                out.arc.deathPos = sim->getPosition();
+                out.arc.survivedTicks = step;
+                out.arc.points.push_back(out.arc.deathPos);
                 break;
             }
 
-            // Lightweight local orb/pad/portal preview (never mutates real level objects!)
+            // Lightweight local orb/pad preview (never mutates real level objects!)
             if (step < horizonTicks - 1u) {
                 auto simRect = sim->getObjectRect();
                 for (int32_t i = std::max(0, pl->m_leftSectionIndex);
@@ -528,7 +668,7 @@ namespace gdpp::solver {
                                     sim->m_isUpsideDown = !sim->m_isUpsideDown;
                                     sim->m_yVelocity = sim->m_isUpsideDown ? 4.5 : -4.5;
                                 }
-                            } else if (cls.category == gdpp::core::ObjectCategory::Orb && simHolding) {
+                            } else if (cls.category == gdpp::core::ObjectCategory::Orb && simHolding && !plan.skipOrbs) {
                                 usedObjects.insert(obj);
                                 float g = sim->m_isUpsideDown ? -1.f : 1.f;
                                 if (cls.orbType == gdpp::core::OrbType::Yellow) sim->m_yVelocity = 11.18 * g;
@@ -551,90 +691,159 @@ namespace gdpp::solver {
             sim->update(stepDt);
 
             const CCPoint pos = sim->getPosition();
-            outMaxX = std::max(outMaxX, pos.x);
-            arc.survivedTicks = step + 1u;
+            out.metrics.maxX = std::max(out.metrics.maxX, pos.x);
+            out.arc.survivedTicks = step + 1u;
 
-            if ((step % 4u) == 0u) {
-                outMinRedClearance = std::min(outMinRedClearance, minRedClearanceAt(pl, pos));
+            if ((step % 6u) == 0u) {
+                minRedClear = std::min(minRedClear, minRedClearanceAt(pl, pos));
             }
-            if ((step % 2u) == 0u || step + 1u == horizonTicks) {
-                arc.points.push_back(pos);
+            if ((step % 3u) == 0u || step + 1u == horizonTicks) {
+                out.arc.points.push_back(pos);
             }
         }
 
+        const CCPoint endPos = sim->getPosition();
+        out.metrics.survivedTicks = out.arc.survivedTicks;
+        out.metrics.survivedFullHorizon = !out.arc.died;
+        out.metrics.endX = endPos.x;
+        out.metrics.endY = endPos.y;
+        out.metrics.endVy = static_cast<float>(sim->m_yVelocity);
+        out.metrics.targetYAtEnd = m_corridorPlanner.sampleTargetY(endPos.x) + plan.targetYBias;
+        out.metrics.nextTargetY = m_corridorPlanner.sampleTargetY(endPos.x + 120.f) + plan.targetYBias;
+        out.metrics.gapHeightAtEnd = m_corridorPlanner.sampleGapHeight(endPos.x);
+        out.metrics.minRedClearance = minRedClear;
+
+        // 2-ply Escape Margin Micro-Probe ("Don't Box Yourself In"):
+        // Continue 48 ticks from rollout endpoint to verify player still has breathing room!
+        if (!out.arc.died) {
+            bool escaped = true;
+            float escClear = 40.f;
+            m_predDied = false;
+            for (uint32_t e = 0; e < 48u; ++e) {
+                resetCollisionLog(sim);
+                pl->checkCollisions(sim, stepDt, false);
+                if (m_predDied) {
+                    escaped = false;
+                    escClear = 0.f;
+                    break;
+                }
+                sim->update(stepDt);
+                if ((e % 12u) == 0u) {
+                    escClear = std::min(escClear, minRedClearanceAt(pl, sim->getPosition()));
+                }
+            }
+            out.metrics.escapeProbeSurvived = escaped;
+            out.metrics.escapeProbeClearance = escClear;
+        } else {
+            out.metrics.escapeProbeSurvived = false;
+            out.metrics.escapeProbeClearance = 0.f;
+        }
+
         s_isPredicting = false;
-        return arc;
+        return out;
     }
 
-    std::vector<InEngineSolver::CandidatePlan> InEngineSolver::buildLookaheadCandidates(
+    std::vector<InEngineSolver::CandidatePlan> InEngineSolver::buildAnticipatoryCandidates(
         SensorInfo const& sensor,
         bool currentlyHolding,
         bool coastDied,
         uint32_t coastDeathStep
     ) const {
         std::vector<CandidatePlan> plans;
+        const float yBias = m_activeTargetYBias;
+        const bool skipOrbs = m_activeSkipOrbsBias;
 
-        // 1. Coast (maintain current hold state) — always evaluated first!
+        // 1. Coast (always first!)
         plans.push_back(CandidatePlan{
-            .kind = gdpp::core::LookaheadActionKind::Coast,
             .transitions = {},
-            .changesHoldState = false,
-            .holdDurationTicks = 0,
+            .isCoast = true,
+            .targetYBias = yBias,
+            .clickCount = 0,
+            .minHoldTicks = 0,
             .label = "COAST"
         });
 
-        // 2. Immediate toggle hold/release
+        // 2. Multi-step Ship / Wave / Swing corridor steering arcs
+        if (sensor.isShipLike) {
+            plans.push_back(CandidatePlan{
+                .transitions = {{.offsetTicks = 0u, .isPress = true}},
+                .closedLoopCorridorSteer = true,
+                .targetYBias = yBias,
+                .clickCount = 1,
+                .minHoldTicks = 16,
+                .label = "HOLD"
+            });
+            plans.push_back(CandidatePlan{
+                .transitions = {{.offsetTicks = 0u, .isPress = false}},
+                .closedLoopCorridorSteer = true,
+                .targetYBias = yBias,
+                .clickCount = 1,
+                .minHoldTicks = 16,
+                .label = "RELEASE"
+            });
+            for (uint16_t d : {uint16_t(16), uint16_t(32)}) {
+                plans.push_back(CandidatePlan{
+                    .transitions = {
+                        {.offsetTicks = 0u, .isPress = !currentlyHolding},
+                        {.offsetTicks = d, .isPress = currentlyHolding}
+                    },
+                    .closedLoopCorridorSteer = true,
+                    .targetYBias = yBias,
+                    .clickCount = 1,
+                    .minHoldTicks = d,
+                    .label = currentlyHolding ? "RELEASE" : "HOLD"
+                });
+            }
+            return plans;
+        }
+
+        // 3. Discrete modes (Cube / Ball / UFO / Spider / Robot):
         plans.push_back(CandidatePlan{
-            .kind = currentlyHolding
-                ? gdpp::core::LookaheadActionKind::Release
-                : gdpp::core::LookaheadActionKind::Hold,
             .transitions = {{.offsetTicks = 0u, .isPress = !currentlyHolding}},
-            .changesHoldState = true,
-            .holdDurationTicks = 12,
+            .targetYBias = yBias,
+            .clickCount = 1,
+            .minHoldTicks = 12,
             .label = currentlyHolding ? "RELEASE" : "HOLD"
         });
 
-        // 3. Clean Tap Now (press 10t then release; or release 10t then hold)
         if (!currentlyHolding) {
             plans.push_back(CandidatePlan{
-                .kind = gdpp::core::LookaheadActionKind::TapNow,
-                .transitions = {{.offsetTicks = 0u, .isPress = true}, {.offsetTicks = 10u, .isPress = false}},
-                .changesHoldState = true,
-                .holdDurationTicks = 10,
+                .transitions = {{.offsetTicks = 0u, .isPress = true}, {.offsetTicks = 12u, .isPress = false}},
+                .targetYBias = yBias,
+                .clickCount = 1,
+                .minHoldTicks = 12,
                 .label = "CLICK"
             });
         } else {
             plans.push_back(CandidatePlan{
-                .kind = gdpp::core::LookaheadActionKind::TapNow,
-                .transitions = {{.offsetTicks = 0u, .isPress = false}, {.offsetTicks = 10u, .isPress = true}},
-                .changesHoldState = true,
-                .holdDurationTicks = 10,
+                .transitions = {{.offsetTicks = 0u, .isPress = false}, {.offsetTicks = 12u, .isPress = true}},
+                .targetYBias = yBias,
+                .clickCount = 1,
+                .minHoldTicks = 12,
                 .label = "RELEASE"
             });
         }
 
-        // 4. Robot mode: distinct jump hold durations
         if (sensor.mode == gdpp::core::PlayerMode::Robot) {
-            for (uint16_t dur : {uint16_t(16), uint16_t(30), uint16_t(46)}) {
+            for (uint16_t dur : {uint16_t(16), uint16_t(32), uint16_t(48)}) {
                 plans.push_back(CandidatePlan{
-                    .kind = gdpp::core::LookaheadActionKind::RobotHold,
                     .transitions = {{.offsetTicks = 0u, .isPress = true}, {.offsetTicks = dur, .isPress = false}},
-                    .changesHoldState = true,
-                    .holdDurationTicks = dur,
+                    .targetYBias = yBias,
+                    .clickCount = 1,
+                    .minHoldTicks = dur,
                     .label = "HOLD"
                 });
             }
         }
 
-        // 5. Targeted Orb timings when an orb enters lookahead
-        if (sensor.hasUpcomingOrb) {
+        // Targeted Orb timings (skip when strategy explicitly tests skipping orb)
+        if (sensor.hasUpcomingOrb && !skipOrbs) {
             const float dx = std::max(0.f, sensor.nextOrbX - sensor.playerX);
-            const float speedUnitsPerSec = 311.58f * std::clamp(sensor.speedMult, 0.5f, 2.0f);
-            const int32_t eta = static_cast<int32_t>(std::round((dx / speedUnitsPerSec) * 240.0));
-            const uint16_t holdDur = sensor.nextOrbIsDash ? 34u : 10u;
-            for (int32_t delta : {-5, 0, 5}) {
+            const int32_t eta = static_cast<int32_t>(std::round((dx / sensor.speedUnitsPerSec) * 240.0));
+            const uint16_t holdDur = sensor.nextOrbIsDash ? 34u : 12u;
+            for (int32_t delta : {-6, 0, 6}) {
                 const uint32_t off = static_cast<uint32_t>(std::max(0, eta + delta));
-                if (off >= LOOKAHEAD_HORIZON_TICKS - 8u) continue;
+                if (off >= ANTICIPATION_HORIZON_TICKS - 16u) continue;
                 std::vector<TransitionOffset> trs;
                 if (currentlyHolding) {
                     trs.push_back({.offsetTicks = (off > 2u) ? (off - 2u) : 0u, .isPress = false});
@@ -642,20 +851,18 @@ namespace gdpp::solver {
                 trs.push_back({.offsetTicks = off, .isPress = true});
                 trs.push_back({.offsetTicks = off + holdDur, .isPress = false});
                 plans.push_back(CandidatePlan{
-                    .kind = sensor.nextOrbIsDash
-                        ? gdpp::core::LookaheadActionKind::DashHold
-                        : gdpp::core::LookaheadActionKind::OrbTap,
                     .transitions = std::move(trs),
-                    .changesHoldState = true,
-                    .holdDurationTicks = holdDur,
+                    .targetYBias = yBias,
+                    .clickCount = 1,
+                    .minHoldTicks = holdDur,
                     .label = "ORB"
                 });
             }
         }
 
-        // 6. Delayed Click timings right before a predicted Coast death
-        if (coastDied && coastDeathStep > 8u) {
-            for (uint32_t lead : {26u, 15u, 7u}) {
+        // Delayed jumps timed right before a predicted Coast collision
+        if (coastDied && coastDeathStep > 10u) {
+            for (uint32_t lead : {28u, 16u, 8u}) {
                 if (coastDeathStep <= lead) continue;
                 const uint32_t off = coastDeathStep - lead;
                 std::vector<TransitionOffset> trs;
@@ -663,12 +870,12 @@ namespace gdpp::solver {
                     trs.push_back({.offsetTicks = (off > 2u) ? (off - 2u) : 0u, .isPress = false});
                 }
                 trs.push_back({.offsetTicks = off, .isPress = true});
-                trs.push_back({.offsetTicks = off + 10u, .isPress = false});
+                trs.push_back({.offsetTicks = off + 12u, .isPress = false});
                 plans.push_back(CandidatePlan{
-                    .kind = gdpp::core::LookaheadActionKind::DelayedClick,
                     .transitions = std::move(trs),
-                    .changesHoldState = true,
-                    .holdDurationTicks = 10,
+                    .targetYBias = yBias,
+                    .clickCount = 1,
+                    .minHoldTicks = 12,
                     .label = "CLICK"
                 });
             }
@@ -677,19 +884,33 @@ namespace gdpp::solver {
         return plans;
     }
 
-    void InEngineSolver::commitDecisionPlan(uint32_t currentTick, CandidatePlan const& plan) {
+    void InEngineSolver::commitDecisionPlan(
+        uint32_t currentTick,
+        CandidatePlan const& plan,
+        bool currentlyHolding
+    ) {
         m_currentDecisionText = plan.label;
-        m_lastDecisionTick = currentTick;
 
-        if (!plan.changesHoldState || plan.transitions.empty()) {
+        if (plan.isCoast) {
             m_nextDecisionTick = currentTick + DECISION_COAST_INTERVAL;
             return;
         }
 
-        // Truncate future unexecuted inputs strictly after currentTick
         std::erase_if(m_liveInputs, [currentTick](gdpp::core::TickInput const& inp) {
             return inp.tick >= currentTick;
         });
+
+        // Commit only the immediate opening transition(s) so multi-step plans re-evaluate cleanly!
+        if (plan.closedLoopCorridorSteer && !plan.transitions.empty()) {
+            const bool firstPress = plan.transitions.front().isPress;
+            if (firstPress != currentlyHolding) {
+                m_liveInputs.push_back({.tick = currentTick, .isPress = firstPress, .isPlayer2 = false});
+            }
+            m_liveInputs = gdpp::core::sanitizeTickInputs(std::move(m_liveInputs));
+            this->setActivePlayback(m_liveInputs, currentTick);
+            m_nextDecisionTick = currentTick + 8u;
+            return;
+        }
 
         uint32_t lastOff = 0;
         for (auto const& tr : plan.transitions) {
@@ -702,74 +923,108 @@ namespace gdpp::solver {
         }
         m_liveInputs = gdpp::core::sanitizeTickInputs(std::move(m_liveInputs));
         this->setActivePlayback(m_liveInputs, currentTick);
-        m_nextDecisionTick = currentTick + std::max<uint32_t>(DECISION_COAST_INTERVAL, std::min<uint32_t>(lastOff + 2u, 14u));
+        m_nextDecisionTick = currentTick + std::max<uint32_t>(DECISION_COAST_INTERVAL, std::min<uint32_t>(lastOff + 2u, 16u));
     }
 
-    bool InEngineSolver::tryBacktrack(PlayLayer* pl) {
+    void InEngineSolver::applyRecoveryStrategyToInputs(
+        gdpp::core::RecoveryStrategy strategy,
+        uint32_t baseTick,
+        bool /*cpHoldingP1*/
+    ) {
+        m_activeTargetYBias = 0.f;
+        m_activeSkipOrbsBias = false;
+        m_strategyBiasUntilTick = baseTick + 180u;
+
+        switch (strategy) {
+            case gdpp::core::RecoveryStrategy::AimUpperCorridor:
+                m_activeTargetYBias = 36.f;
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 17u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::AimLowerCorridor:
+                m_activeTargetYBias = -36.f;
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::DelayClickPlus8:
+                m_liveInputs.push_back({.tick = baseTick + 9u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 21u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::EarlyClickMinus8:
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 13u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::ToggleOrbChoice:
+                m_activeSkipOrbsBias = true;
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::ShortHold:
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 10u, .isPress = false});
+                break;
+            case gdpp::core::RecoveryStrategy::LongHold:
+            default:
+                m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
+                m_liveInputs.push_back({.tick = baseTick + 38u, .isPress = false});
+                break;
+        }
+        m_liveInputs = gdpp::core::sanitizeTickInputs(std::move(m_liveInputs));
+    }
+
+    bool InEngineSolver::tryBacktrack(PlayLayer* pl, uint32_t currentTick) {
         if (!pl) return false;
-        ++m_backtrackCount;
-        ++m_totalRetries;
-        if (m_totalRetries > MAX_TOTAL_RETRIES) {
+        const uint32_t survived = (currentTick > m_lastRestoreTick) ? (currentTick - m_lastRestoreTick) : 0u;
+        auto dir = m_btController.requestBacktrack(m_renderFrameIndex, survived);
+
+        if (auto poppedId = m_btController.takeLastPoppedCheckpointId(); poppedId.has_value()) {
+            m_btCheckpoints.erase(*poppedId);
+        }
+
+        if (dir.kind == gdpp::core::BacktrackResultKind::RateLimitedThisFrame) {
+            return true; // Yield frame cleanly (anti-cascade: max 1 restore/frame!)
+        }
+        if (dir.kind == gdpp::core::BacktrackResultKind::Exhausted) {
             return false;
         }
 
-        while (!m_backtrackStack.empty()) {
-            auto& top = m_backtrackStack.back();
-            if (top.nextAltIdx >= 7u) {
-                m_backtrackStack.pop_back();
-                continue;
-            }
-            const uint8_t alt = top.nextAltIdx++;
-            this->restoreCheckpoint(pl, top.cp);
+        auto it = m_btCheckpoints.find(dir.checkpointId);
+        if (it == m_btCheckpoints.end()) {
+            return false;
+        }
+        auto& stored = it->second;
 
-            // Roll back live inputs to checkpoint tick
-            if (m_liveInputs.size() > top.inputPrefixLen) {
-                m_liveInputs.resize(top.inputPrefixLen);
-            }
-            std::erase_if(m_liveInputs, [&](gdpp::core::TickInput const& i) {
-                return i.tick > top.cp.tick;
-            });
+        m_liveInputs = stored.prefixInputs;
+        this->applyRecoveryStrategyToInputs(dir.strategy, dir.checkpointTick, stored.cp.holdingP1);
 
-            const uint32_t baseTick = top.cp.tick;
-            switch (alt) {
-                case 0: // Release & Coast
-                    m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
-                    break;
-                case 1: // Immediate Tap 10t
-                    m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 11u, .isPress = false});
-                    break;
-                case 2: // Medium Hold 24t
-                    m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 25u, .isPress = false});
-                    break;
-                case 3: // Delayed Tap +8t
-                    m_liveInputs.push_back({.tick = baseTick + 8u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 18u, .isPress = false});
-                    break;
-                case 4: // Delayed Tap +18t
-                    m_liveInputs.push_back({.tick = baseTick + 18u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 28u, .isPress = false});
-                    break;
-                case 5: // Long Hold 48t
-                    m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 49u, .isPress = false});
-                    break;
-                case 6: // Release 14t then Tap
-                default:
-                    m_liveInputs.push_back({.tick = baseTick + 1u, .isPress = false});
-                    m_liveInputs.push_back({.tick = baseTick + 15u, .isPress = true});
-                    m_liveInputs.push_back({.tick = baseTick + 25u, .isPress = false});
-                    break;
+        m_activeBranchText = fmt::format(
+            "Br {}/{} @ {:.0f}% ({})",
+            dir.branchNumber,
+            dir.totalBranches,
+            dir.checkpointProgressPct,
+            gdpp::core::recoveryStrategyName(dir.strategy)
+        );
+        m_currentDecisionText = "BACKTRACK";
+
+        // Automatic 0% silent fast-forward escalation when Move/Spawn trigger drift causes quick deaths!
+        if (dir.useFastForwardFromStart) {
+            if (pl->m_checkpointArray) {
+                pl->m_checkpointArray->removeAllObjects();
             }
-            m_liveInputs = gdpp::core::sanitizeTickInputs(std::move(m_liveInputs));
-            this->setActivePlayback(m_liveInputs, baseTick);
-            m_lastCheckpointTick = baseTick;
-            m_nextDecisionTick = baseTick + 20u;
-            m_currentDecisionText = "BACKTRACK";
+            s_isStepping = true;
+            pl->resetLevelFromStart();
+            s_isStepping = false;
+            m_branchDied = false;
+            m_branchCompleted = false;
+            m_rewindTargetTick = dir.checkpointTick;
+            m_lastRestoreTick = dir.checkpointTick;
+            this->setActivePlayback(m_liveInputs, 0u);
+            m_stage = SolverStage::RewindingFastForward;
             return true;
         }
-        return false;
+
+        this->restoreCheckpoint(pl, stored.cp);
+        this->setActivePlayback(m_liveInputs, dir.checkpointTick);
+        m_nextDecisionTick = dir.checkpointTick + 16u;
+        return true;
     }
 
     void InEngineSolver::runInitStep(PlayLayer* pl) {
@@ -787,7 +1042,8 @@ namespace gdpp::solver {
         m_levelLengthX = safeLevelLength(pl);
         m_snapshot.levelEndX = m_levelLengthX;
         m_liveInputs.clear();
-        m_backtrackStack.clear();
+        m_btController.clear();
+        m_btCheckpoints.clear();
         m_recentClickMarkers.clear();
 
         if (m_request.analyzeOnly) {
@@ -808,9 +1064,8 @@ namespace gdpp::solver {
             return;
         }
 
-        const uint32_t curTick = currentTickOf(pl);
-        m_lastCheckpointTick = curTick;
-        m_nextDecisionTick = curTick;
+        m_nextDecisionTick = currentTickOf(pl);
+        m_lastRestoreTick = m_nextDecisionTick;
         m_stage = SolverStage::Solving;
     }
 
@@ -832,15 +1087,39 @@ namespace gdpp::solver {
             }
             m_bestInputs = m_liveInputs;
             m_bestX = pl->m_player1 ? pl->m_player1->getPositionX() : 0.f;
-            if (!m_branchDied) {
+            if (!m_branchDied && tick >= 2u) {
                 auto cp = this->captureCheckpoint(pl, m_liveHoldingP1, m_liveHoldingP2);
                 if (cp.gdCp) {
-                    m_backtrackStack.push_back(BacktrackPoint{std::move(cp), m_liveInputs.size(), 0});
+                    const float pct = std::clamp((cp.x / std::max(1.f, m_levelLengthX)) * 100.f, 0.f, 100.f);
+                    uint32_t id = m_btController.pushCheckpoint(cp.tick, pct);
+                    m_btCheckpoints[id] = StoredBacktrackData{std::move(cp), m_liveInputs};
                 }
             }
-            m_lastCheckpointTick = tick;
+            m_lastRestoreTick = tick;
             m_nextDecisionTick = tick;
             m_branchDied = false;
+            m_stage = SolverStage::Solving;
+            return;
+        }
+        this->stepOneTick(pl, origUpdate);
+    }
+
+    void InEngineSolver::runRewindingFastForwardStep(
+        PlayLayer* pl,
+        std::function<void(float)> const& origUpdate
+    ) {
+        if (m_savePartialRequested) {
+            m_savePartialRequested = false;
+            m_pruneInputs = gdpp::core::sanitizeTickInputs(m_bestInputs);
+            m_stage = SolverStage::FinalVerifyCapture;
+            m_finalStarted = false;
+            return;
+        }
+        const uint32_t tick = currentTickOf(pl);
+        if (m_branchDied || tick >= m_rewindTargetTick) {
+            m_branchDied = false;
+            m_nextDecisionTick = tick + 12u;
+            m_lastRestoreTick = tick;
             m_stage = SolverStage::Solving;
             return;
         }
@@ -862,29 +1141,30 @@ namespace gdpp::solver {
         const uint32_t tick = currentTickOf(pl);
         const float px = pl->m_player1 ? pl->m_player1->getPositionX() : 0.f;
 
+        if (tick > m_strategyBiasUntilTick) {
+            m_activeTargetYBias = 0.f;
+            m_activeSkipOrbsBias = false;
+        }
+
         if (px > m_bestX) {
             m_bestX = px;
             m_bestInputs = m_liveInputs;
         }
 
         if (m_branchCompleted || px >= m_levelLengthX - 10.f) {
-            log::info("InEngineSolver FOUND 100% ROUTE! (clicks={}, backtracks={})",
-                std::count_if(m_liveInputs.begin(), m_liveInputs.end(), [](auto const& i) { return i.isPress; }),
-                m_backtrackCount);
             m_bestInputs = gdpp::core::sanitizeTickInputs(m_liveInputs);
             m_pruneInputs = m_bestInputs;
-            this->releaseAllCheckpoints();
+            this->releaseAllCheckpoints(pl);
             m_stage = SolverStage::Pruning;
             m_pruneCapturedMilestones = false;
             m_trialRunning = false;
             m_currentDecisionText = "PRUNE";
+            m_activeBranchText.clear();
             return;
         }
 
         if (m_branchDied) {
-            if (!this->tryBacktrack(pl)) {
-                log::warn("InEngineSolver exhausted backtracking at {:.1f}%",
-                    (m_bestX / std::max(1.f, m_levelLengthX)) * 100.f);
+            if (!this->tryBacktrack(pl, tick)) {
                 m_pruneInputs = gdpp::core::sanitizeTickInputs(m_bestInputs);
                 m_stage = SolverStage::FinalVerifyCapture;
                 m_finalStarted = false;
@@ -892,87 +1172,79 @@ namespace gdpp::solver {
             return;
         }
 
-        // Save periodic real CheckpointObject for dead-end backtracking
-        if (tick >= m_lastCheckpointTick + CHECKPOINT_STRIDE_TICKS && tick >= 2u) {
+        auto sensor = this->senseUpcoming(pl);
+        const bool atMajorTransition = sensor.hasUpcomingPortal || sensor.hasUpcomingOrb;
+
+        // Meaningful checkpoint spacing (~0.8s / 192 ticks, or right before portal/orb)
+        if (m_btController.shouldSaveCheckpoint(tick, atMajorTransition)) {
             auto cp = this->captureCheckpoint(pl, m_liveHoldingP1, m_liveHoldingP2);
             if (cp.gdCp) {
-                m_lastCheckpointTick = cp.tick;
-                m_backtrackStack.push_back(BacktrackPoint{std::move(cp), m_liveInputs.size(), 0});
-                if (m_backtrackStack.size() > MAX_BACKTRACK_CHECKPOINTS) {
-                    m_backtrackStack.erase(m_backtrackStack.begin());
+                const float pct = std::clamp((cp.x / std::max(1.f, m_levelLengthX)) * 100.f, 0.f, 100.f);
+                uint32_t id = m_btController.pushCheckpoint(cp.tick, pct);
+                m_btCheckpoints[id] = StoredBacktrackData{std::move(cp), m_liveInputs};
+                if (auto popped = m_btController.takeLastPoppedCheckpointId(); popped.has_value()) {
+                    m_btCheckpoints.erase(*popped);
                 }
             }
         }
 
-        // Predictive Lookahead Evaluation (ShowTrajectory-powered!)
-        auto sensor = this->senseUpcoming(pl);
+        // Long-range anticipatory corridor scan + multi-step rollouts
         const bool needEval = (tick >= m_nextDecisionTick) || sensor.hasUpcomingOrb || sensor.hasUpcomingPortal;
         if (needEval && m_simPlayer1) {
-            // Evaluate Coast first to know if/when Coast dies
+            this->buildCorridorAhead(pl, sensor);
+
+            const float curCps = computeLocalCps(m_liveInputs, tick);
             CandidatePlan coastPlan{
-                .kind = gdpp::core::LookaheadActionKind::Coast,
                 .transitions = {},
-                .changesHoldState = false,
-                .holdDurationTicks = 0,
+                .isCoast = true,
+                .targetYBias = m_activeTargetYBias,
+                .clickCount = 0,
+                .minHoldTicks = 0,
                 .label = "COAST"
             };
-            float coastClear = 0.f, coastMaxX = px;
-            auto coastArc = this->rolloutCandidate(pl, coastPlan, LOOKAHEAD_HORIZON_TICKS, coastClear, coastMaxX);
+            auto coastOut = this->rolloutCandidate(pl, coastPlan, ANTICIPATION_HORIZON_TICKS, curCps);
 
-            auto plans = this->buildLookaheadCandidates(sensor, m_liveHoldingP1, coastArc.died, coastArc.survivedTicks);
+            auto plans = this->buildAnticipatoryCandidates(
+                sensor, m_liveHoldingP1, coastOut.arc.died, coastOut.arc.survivedTicks
+            );
             std::vector<PredictedArc> arcs;
-            std::vector<gdpp::core::LookaheadCandidateMetrics> metrics;
+            std::vector<gdpp::core::AnticipatoryRolloutMetrics> metrics;
             arcs.reserve(plans.size());
             metrics.reserve(plans.size());
 
-            const float curCps = computeLocalCps(m_liveInputs, tick);
             for (size_t i = 0; i < plans.size(); ++i) {
-                float minClear = 0.f, maxX = px;
-                PredictedArc arc;
                 if (i == 0) {
-                    arc = std::move(coastArc);
-                    minClear = coastClear;
-                    maxX = coastMaxX;
+                    arcs.push_back(std::move(coastOut.arc));
+                    metrics.push_back(coastOut.metrics);
                 } else {
-                    arc = this->rolloutCandidate(pl, plans[i], LOOKAHEAD_HORIZON_TICKS, minClear, maxX);
+                    auto out = this->rolloutCandidate(pl, plans[i], ANTICIPATION_HORIZON_TICKS, curCps);
+                    arcs.push_back(std::move(out.arc));
+                    metrics.push_back(out.metrics);
                 }
-
-                metrics.push_back(gdpp::core::LookaheadCandidateMetrics{
-                    .kind = plans[i].kind,
-                    .survivedTicks = arc.survivedTicks,
-                    .horizonTicks = LOOKAHEAD_HORIZON_TICKS,
-                    .startX = px,
-                    .maxX = maxX,
-                    .minRedClearance = minClear,
-                    .changesHoldState = plans[i].changesHoldState,
-                    .holdDurationTicks = plans[i].holdDurationTicks,
-                    .localCps = curCps + (plans[i].changesHoldState ? 1.f : 0.f),
-                    .survivedFullHorizon = !arc.died
-                });
-                arcs.push_back(std::move(arc));
             }
 
-            auto decision = gdpp::core::selectBestLookaheadOption(metrics, 26u);
+            auto decision = gdpp::core::selectBestAnticipatoryOption(metrics, 30u);
             if (decision.bestIndex < arcs.size()) {
                 arcs[decision.bestIndex].chosen = true;
             }
             m_lastPredictedArcs = std::move(arcs);
 
-            auto const& chosenMetric = metrics[decision.bestIndex];
-            m_lastLookaheadText = chosenMetric.survivedFullHorizon
-                ? fmt::format("LA: OK {}t", chosenMetric.survivedTicks)
-                : fmt::format("LA: DANGER {}t", chosenMetric.survivedTicks);
+            auto const& chosenM = metrics[decision.bestIndex];
+            m_lastLookaheadText = chosenM.survivedFullHorizon
+                ? (chosenM.escapeProbeSurvived
+                    ? fmt::format("LA: OK {}t", chosenM.survivedTicks)
+                    : fmt::format("LA: TIGHT {}t", chosenM.survivedTicks))
+                : fmt::format("LA: DANGER {}t", chosenM.survivedTicks);
 
-            if (decision.allOptionsDieSoon && !m_backtrackStack.empty()) {
-                if (this->tryBacktrack(pl)) {
+            if (decision.allOptionsDieSoon && !m_btController.empty()) {
+                if (this->tryBacktrack(pl, tick)) {
                     return;
                 }
             }
 
-            this->commitDecisionPlan(tick, plans[decision.bestIndex]);
+            this->commitDecisionPlan(tick, plans[decision.bestIndex], m_liveHoldingP1);
         }
 
-        // Advance real GD physics by 1 tick
         this->stepOneTick(pl, origUpdate);
     }
 
@@ -989,6 +1261,7 @@ namespace gdpp::solver {
 
         if (!m_pruneCapturedMilestones) {
             if (m_milestones.empty()) {
+                if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
                 s_isStepping = true;
                 pl->resetLevelFromStart();
                 s_isStepping = false;
@@ -1030,6 +1303,7 @@ namespace gdpp::solver {
         if (!m_trialRunning) {
             if (m_pruneIdx == 0) {
                 m_milestones.clear();
+                if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
                 m_stage = SolverStage::CenteringWindows;
                 m_centerCapturedCps = false;
                 m_centerTrialRunning = false;
@@ -1087,6 +1361,7 @@ namespace gdpp::solver {
 
         if (!m_centerCapturedCps) {
             if (m_fineCps.empty()) {
+                if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
                 s_isStepping = true;
                 pl->resetLevelFromStart();
                 s_isStepping = false;
@@ -1116,6 +1391,7 @@ namespace gdpp::solver {
 
         if (m_centerIdx >= m_pruneInputs.size()) {
             m_fineCps.clear();
+            if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
             m_stage = SolverStage::FinalVerifyCapture;
             m_finalStarted = false;
             m_currentDecisionText = "VERIFY";
@@ -1366,7 +1642,10 @@ namespace gdpp::solver {
             m_snapshot.hitboxes.clear();
             m_capturedObjects.clear();
             m_lastPredictedArcs.clear();
+            m_corridorGuidePoints.clear();
+            m_corridorPinches.clear();
 
+            if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects();
             s_isStepping = true;
             pl->resetLevelFromStart();
             s_isStepping = false;
@@ -1404,7 +1683,7 @@ namespace gdpp::solver {
     }
 
     void InEngineSolver::finalizeAndFinish(
-        PlayLayer* /*pl*/,
+        PlayLayer* pl,
         bool verified,
         std::string confidence
     ) {
@@ -1434,7 +1713,7 @@ namespace gdpp::solver {
 
         auto onFinish = std::move(m_onFinish);
         const bool openEditor = m_request.openEditorOnFinish;
-        this->shutdown();
+        this->shutdown(pl);
         m_stage = SolverStage::Done;
         m_finishedFired = true;
         if (onFinish) {
@@ -1455,11 +1734,12 @@ namespace gdpp::solver {
         st.elapsedSec = std::chrono::duration<double>(now - m_startTime).count();
         st.speedMode = static_cast<int>(m_speedMode);
         st.showHitboxes = m_showHitboxes;
-        st.backtrackCount = m_backtrackCount;
+        st.backtrackCount = m_btController.totalBacktracks();
         st.clickCount = static_cast<uint32_t>(
             std::count_if(m_liveInputs.begin(), m_liveInputs.end(), [](auto const& i) { return i.isPress; })
         );
         st.lookaheadText = m_lastLookaheadText;
+        st.branchText = m_activeBranchText;
 
         const float livePct = (pl && pl->m_player1)
             ? std::clamp((pl->m_player1->getPositionX() / std::max(1.f, m_levelLengthX)) * 100.f, 0.f, 100.f)
@@ -1473,6 +1753,12 @@ namespace gdpp::solver {
                 st.decisionText = "INIT";
                 st.progressPct = livePct;
                 st.allowSavePartial = false;
+                break;
+            case SolverStage::RewindingFastForward:
+                st.stageText = "Rewinding Exact Triggers";
+                st.decisionText = "BACKTRACK";
+                st.progressPct = bestPct;
+                st.allowSavePartial = true;
                 break;
             case SolverStage::Solving:
                 st.stageText = "Stage 1/4: Solving";
@@ -1513,10 +1799,11 @@ namespace gdpp::solver {
         std::function<void(float dt)> const& callOriginalUpdate
     ) {
         if (!pl || !this->isRunning()) return;
+        ++m_renderFrameIndex;
 
         if (m_cancelRequested) {
             auto onFinish = std::move(m_onFinish);
-            this->shutdown();
+            this->shutdown(pl);
             m_stage = SolverStage::Done;
             m_finishedFired = true;
             if (onFinish) {
@@ -1552,6 +1839,9 @@ namespace gdpp::solver {
                     break;
                 case SolverStage::FastForwardSeed:
                     this->runFastForwardSeedStep(pl, callOriginalUpdate);
+                    break;
+                case SolverStage::RewindingFastForward:
+                    this->runRewindingFastForwardStep(pl, callOriginalUpdate);
                     break;
                 case SolverStage::Solving:
                     this->runSolvingStep(pl, callOriginalUpdate);
