@@ -57,4 +57,47 @@ namespace gdpp::core {
         std::atomic<bool> const* cancelFlag = nullptr
     );
 
+    /// @brief Concrete human action primitives evaluated by the `ShowTrajectory`-powered
+    /// predictive lookahead solver.
+    enum class LookaheadActionKind : uint8_t {
+        Coast,
+        Hold,
+        Release,
+        TapNow,
+        DelayedClick,
+        OrbTap,
+        DashHold,
+        RobotHold
+    };
+
+    struct LookaheadCandidateMetrics {
+        LookaheadActionKind kind = LookaheadActionKind::Coast;
+        uint32_t survivedTicks = 0;
+        uint32_t horizonTicks = 160;
+        float startX = 0.f;
+        float maxX = 0.f;
+        float minRedClearance = 0.f;
+        bool changesHoldState = false;
+        uint16_t holdDurationTicks = 0;
+        float localCps = 0.f;
+        bool survivedFullHorizon = false;
+    };
+
+    struct LookaheadDecision {
+        size_t bestIndex = 0;
+        float bestScore = -1e9f;
+        bool allOptionsDieSoon = false;
+    };
+
+    /// @brief Scores a predicted future trajectory favoring full survival, hazard clearance,
+    /// and minimal human-viable clicks (strong bonus for coasting when safe).
+    [[nodiscard]] float scoreLookaheadCandidate(LookaheadCandidateMetrics const& m) noexcept;
+
+    /// @brief Selects the best lookahead candidate and flags `allOptionsDieSoon` when every
+    /// candidate dies before `dangerThresholdTicks` (signaling checkpoint backtracking).
+    [[nodiscard]] LookaheadDecision selectBestLookaheadOption(
+        std::vector<LookaheadCandidateMetrics> const& options,
+        uint32_t dangerThresholdTicks = 28
+    ) noexcept;
+
 } // namespace gdpp::core

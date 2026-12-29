@@ -178,3 +178,127 @@ GDPP_TEST(SchemaVersionBumpedTo4) {
     EXPECT_EQ(p.schemaVersion, 4u);
     EXPECT_EQ(PROFILE_SCHEMA_VERSION, 4u);
 }
+
+GDPP_TEST(LookaheadPrefersCoastWhenCoastSurvivesSafely) {
+    std::vector<LookaheadCandidateMetrics> options = {
+        {
+            .kind = LookaheadActionKind::Coast,
+            .survivedTicks = 160,
+            .horizonTicks = 160,
+            .startX = 100.f,
+            .maxX = 310.f,
+            .minRedClearance = 30.f,
+            .changesHoldState = false,
+            .survivedFullHorizon = true
+        },
+        {
+            .kind = LookaheadActionKind::TapNow,
+            .survivedTicks = 160,
+            .horizonTicks = 160,
+            .startX = 100.f,
+            .maxX = 310.f,
+            .minRedClearance = 30.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 10,
+            .survivedFullHorizon = true
+        }
+    };
+    auto d = selectBestLookaheadOption(options, 28);
+    EXPECT_EQ(d.bestIndex, 0u);
+    EXPECT_FALSE(d.allOptionsDieSoon);
+}
+
+GDPP_TEST(LookaheadChoosesClickOrHoldToAvoidUpcomingDeath) {
+    std::vector<LookaheadCandidateMetrics> options = {
+        {
+            .kind = LookaheadActionKind::Coast,
+            .survivedTicks = 32,
+            .horizonTicks = 160,
+            .startX = 200.f,
+            .maxX = 242.f,
+            .minRedClearance = 0.f,
+            .changesHoldState = false,
+            .survivedFullHorizon = false
+        },
+        {
+            .kind = LookaheadActionKind::TapNow,
+            .survivedTicks = 160,
+            .horizonTicks = 160,
+            .startX = 200.f,
+            .maxX = 410.f,
+            .minRedClearance = 22.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 10,
+            .survivedFullHorizon = true
+        }
+    };
+    auto d = selectBestLookaheadOption(options, 28);
+    EXPECT_EQ(d.bestIndex, 1u);
+    EXPECT_FALSE(d.allOptionsDieSoon);
+}
+
+GDPP_TEST(LookaheadPrefersHigherRedClearanceAndAvoidsMicroTap) {
+    std::vector<LookaheadCandidateMetrics> options = {
+        {
+            .kind = LookaheadActionKind::TapNow,
+            .survivedTicks = 160,
+            .horizonTicks = 160,
+            .startX = 300.f,
+            .maxX = 500.f,
+            .minRedClearance = 4.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 4, // micro-tap < 8 ticks
+            .survivedFullHorizon = true
+        },
+        {
+            .kind = LookaheadActionKind::DelayedClick,
+            .survivedTicks = 160,
+            .horizonTicks = 160,
+            .startX = 300.f,
+            .maxX = 500.f,
+            .minRedClearance = 28.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 12,
+            .survivedFullHorizon = true
+        }
+    };
+    auto d = selectBestLookaheadOption(options, 28);
+    EXPECT_EQ(d.bestIndex, 1u);
+    EXPECT_FALSE(d.allOptionsDieSoon);
+}
+
+GDPP_TEST(LookaheadTriggersBacktrackWhenAllOptionsDieSoon) {
+    std::vector<LookaheadCandidateMetrics> options = {
+        {
+            .kind = LookaheadActionKind::Coast,
+            .survivedTicks = 12,
+            .horizonTicks = 160,
+            .startX = 500.f,
+            .maxX = 515.f,
+            .survivedFullHorizon = false
+        },
+        {
+            .kind = LookaheadActionKind::Hold,
+            .survivedTicks = 18,
+            .horizonTicks = 160,
+            .startX = 500.f,
+            .maxX = 524.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 18,
+            .survivedFullHorizon = false
+        },
+        {
+            .kind = LookaheadActionKind::TapNow,
+            .survivedTicks = 16,
+            .horizonTicks = 160,
+            .startX = 500.f,
+            .maxX = 521.f,
+            .changesHoldState = true,
+            .holdDurationTicks = 10,
+            .survivedFullHorizon = false
+        }
+    };
+    auto d = selectBestLookaheadOption(options, 28);
+    EXPECT_TRUE(d.allOptionsDieSoon);
+    EXPECT_EQ(d.bestIndex, 1u);
+}

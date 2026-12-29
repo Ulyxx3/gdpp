@@ -12,11 +12,13 @@
 #include "ui/RunResultsPopup.hpp"
 
 #include <Geode/binding/CheckpointObject.hpp>
+#include <Geode/binding/EffectGameObject.hpp>
 #include <Geode/binding/EndLevelLayer.hpp>
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/GameStatsManager.hpp>
 #include <Geode/loader/Loader.hpp>
+#include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/FMODAudioEngine.hpp>
 #include <Geode/modify/GameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -190,18 +192,26 @@ class $modify(GDPPScanAudioHook, FMODAudioEngine) {
     }
 };
 
-// Suppress purely cosmetic effects during inner solver ticks (never skips updateVisibility!).
+// Suppress purely cosmetic effects during inner solver ticks OR ghost prediction rollouts.
 class $modify(GDPPScanHardStreakHook, HardStreak) {
     void addPoint(cocos2d::CCPoint p0) {
-        if (gdpp::solver::InEngineSolver::isStepping()) return;
+        if (gdpp::solver::InEngineSolver::isStepping() || gdpp::solver::InEngineSolver::isPredicting()) return;
         HardStreak::addPoint(p0);
     }
 };
 
 class $modify(GDPPScanGameObjectHook, GameObject) {
     void playShineEffect() {
-        if (gdpp::solver::InEngineSolver::isStepping()) return;
+        if (gdpp::solver::InEngineSolver::isStepping() || gdpp::solver::InEngineSolver::isPredicting()) return;
         GameObject::playShineEffect();
+    }
+};
+
+// Prevent ghost trajectory predictions from mutating real triggers (matches eclipse_ulyx ShowTrajectory.cpp).
+class $modify(GDPPScanEffectObjectHook, EffectGameObject) {
+    void triggerObject(GJBaseGameLayer* p0, int p1, std::vector<int> const* p2) override {
+        if (gdpp::solver::InEngineSolver::isPredicting()) return;
+        EffectGameObject::triggerObject(p0, p1, p2);
     }
 };
 
@@ -267,11 +277,17 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
         if (!g_inInnerStep && session.isInEngineScanning() && g_activeSolver && g_activeSolver->isRunning()) {
             auto* pl = typeinfo_cast<PlayLayer*>(this);
             if (pl) {
+                // CRITICAL FIX: Wait until GD actually starts the level and advances past tick 0
+                // before hijacking update(), so checkpoints & movement are always valid!
+                const uint32_t curTick = gdpp::core::halfTicksToTicks(m_gameState.m_currentProgress);
+                if (!pl->m_started || pl->m_isPaused || curTick < 1u) {
+                    GJBaseGameLayer::update(dt);
+                    return;
+                }
                 g_inInnerStep = true;
                 g_activeSolver->stepFrameBudget(
                     pl,
-                    [this](float stepDt) { GJBaseGameLayer::update(stepDt); },
-                    12.5
+                    [this](float stepDt) { GJBaseGameLayer::update(stepDt); }
                 );
                 g_inInnerStep = false;
                 return;
@@ -322,6 +338,44 @@ class $modify(GDPPSafeNoclipBGL, GJBaseGameLayer) {
         }
     }
 
+    bool canBeActivatedByPlayer(PlayerObject* p0, EffectGameObject* p1) {
+        if (gdpp::solver::InEngineSolver::isPredicting()) return false;
+        return GJBaseGameLayer::canBeActivatedByPlayer(p0, p1);
+    }
+
+    void flipGravity(PlayerObject* p0, bool p1, bool p2) {
+        if (gdpp::solver::InEngineSolver::isPredicting()) return;
+        GJBaseGameLayer::flipGravity(p0, p1, p2);
+    }
+
+    void playerTouchedRing(PlayerObject* player, RingObject* ring) {
+        if (gdpp::solver::InEngineSolver::isPredicting()) return;
+        GJBaseGameLayer::playerTouchedRing(player, ring);
+    }
+
+    // Restrict ghost trajectory collision checks strictly to Solid/Hazard/Slope (never trigger real objects).
+    void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* vec, int objectsCount, float dt) {
+        if (gdpp::solver::InEngineSolver::isPredicting() && vec) {
+            std::vector<GameObject*> filtered;
+#ifndef GEODE_IS_ANDROID
+            filtered.reserve(static_cast<size_t>(std::max(0, objectsCount)));
+#endif
+            for (int i = 0; i < objectsCount; ++i) {
+                GameObject* obj = vec->at(i);
+                if (!obj) continue;
+                if (obj->m_objectType == GameObjectType::Solid ||
+                    obj->m_objectType == GameObjectType::Hazard ||
+                    obj->m_objectType == GameObjectType::AnimatedHazard ||
+                    obj->m_objectType == GameObjectType::Slope) {
+                    filtered.push_back(obj);
+                }
+            }
+            GJBaseGameLayer::collisionCheckObjects(player, &filtered, static_cast<int>(filtered.size()), dt);
+            return;
+        }
+        GJBaseGameLayer::collisionCheckObjects(player, vec, objectsCount, dt);
+    }
+
     // Exact 1-to-1 tick parity: InEngineScan, InEngineAnalyze, and Autoplay ALL apply inputs here.
     void processQueuedButtons(float dt, bool clearInputQueue) {
         GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
@@ -354,6 +408,7 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         bool m_touchedCbs = false;
         cocos2d::CCLayerColor* m_noclipTint = nullptr;
         cocos2d::CCDrawNode* m_autoplayDrawNode = nullptr;
+        cocos2d::CCDrawNode* m_trajectoryDrawNode = nullptr;
         gdpp::ui::PPHudLayer* m_hud = nullptr;
         gdpp::solver::ScanOverlayLayer* m_scanOverlay = nullptr;
         std::unique_ptr<gdpp::solver::InEngineSolver> m_solver;
@@ -438,14 +493,23 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         return std::max<int32_t>(0, offset);
     }
 
-    void drawAutoplayHitboxes() {
+    void drawHitboxesOverlay(bool isScanMode) {
         auto* drawNode = m_fields->m_autoplayDrawNode;
         if (!drawNode) return;
         drawNode->clear();
 
+        auto* trajNode = m_fields->m_trajectoryDrawNode;
+        if (trajNode) trajNode->clear();
+
         auto& session = gdpp::core::SessionManager::get();
-        if (!session.isAutoplay() || !Mod::get()->getSettingValue<bool>("autoplay-show-hitboxes")) {
-            return;
+        if (isScanMode) {
+            if (!m_fields->m_solver || !m_fields->m_solver->showHitboxes()) {
+                return;
+            }
+        } else {
+            if (!session.isAutoplay() || !Mod::get()->getSettingValue<bool>("autoplay-show-hitboxes")) {
+                return;
+            }
         }
 
         const ccColor4F solidCol{0.0f, 0.35f, 1.0f, 0.85f};
@@ -454,6 +518,8 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         const ccColor4F passFill{0.0f, 0.90f, 0.95f, 0.16f};
         const ccColor4F dangerCol{1.0f, 0.18f, 0.18f, 0.95f};
         const ccColor4F dangerFill{1.0f, 0.18f, 0.18f, 0.25f};
+        const ccColor4F otherCol{0.18f, 0.96f, 0.42f, 0.88f};
+        const ccColor4F otherFill{0.98f, 0.85f, 0.18f, 0.16f};
         const ccColor4F playerCol{1.0f, 0.92f, 0.15f, 0.95f};
         const ccColor4F playerFill{1.0f, 0.92f, 0.15f, 0.18f};
         const ccColor4F playerInnerCol{0.2f, 1.0f, 0.35f, 0.95f};
@@ -510,12 +576,24 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
                             0.35f,
                             obj->m_isPassable ? passCol : solidCol
                         );
+                    } else if (isScanMode) {
+                        auto cls = gdpp::core::classifyObject(obj->m_objectID);
+                        if (cls.category == gdpp::core::ObjectCategory::Orb ||
+                            cls.category == gdpp::core::ObjectCategory::Pad ||
+                            cls.category == gdpp::core::ObjectCategory::Portal) {
+                            float r = std::max(obj->m_scaleX, obj->m_scaleY) * obj->m_objectRadius;
+                            if (r > 0.f && cls.category == gdpp::core::ObjectCategory::Orb) {
+                                drawNode->drawCircle(obj->getPosition(), r, otherFill, 0.35f, otherCol, 12);
+                            } else {
+                                drawHitboxRect(drawNode, obj->getObjectRect(), otherFill, 0.35f, otherCol);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        const bool holding = session.state().autoplayHolding;
+        const bool holding = !isScanMode && session.state().autoplayHolding;
         auto drawPlayer = [&](PlayerObject* p) {
             if (!p) return;
             drawHitboxRect(drawNode, p->getObjectRect(), playerFill, 0.5f, playerCol);
@@ -533,6 +611,35 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         drawPlayer(m_player1);
         if (m_gameState.m_isDualMode) {
             drawPlayer(m_player2);
+        }
+
+        // Live predicted future trajectories (ShowTrajectory-style) during In-Engine Scan!
+        if (isScanMode && trajNode && m_fields->m_solver) {
+            auto const& arcs = m_fields->m_solver->lastPredictedArcs();
+            // Draw rejected/alternative arcs first so chosen surviving arc stands out on top.
+            for (int pass = 0; pass < 2; ++pass) {
+                for (auto const& arc : arcs) {
+                    const bool drawChosen = (pass == 1);
+                    if (arc.chosen != drawChosen) continue;
+                    if (arc.points.size() < 2) continue;
+                    ccColor4F col = arc.chosen
+                        ? (arc.died ? ccColor4F{1.0f, 0.45f, 0.15f, 0.96f} : ccColor4F{0.15f, 1.0f, 0.55f, 0.98f})
+                        : (arc.died ? ccColor4F{1.0f, 0.18f, 0.20f, 0.62f} : ccColor4F{1.0f, 0.90f, 0.25f, 0.42f});
+                    float w = arc.chosen ? 1.35f : (arc.died ? 0.72f : 0.65f);
+                    for (size_t i = 1; i < arc.points.size(); ++i) {
+                        trajNode->drawSegment(arc.points[i - 1], arc.points[i], w, col);
+                    }
+                    if (arc.died) {
+                        constexpr float X = 5.5f;
+                        CCPoint dp = arc.deathPos;
+                        trajNode->drawSegment({dp.x - X, dp.y - X}, {dp.x + X, dp.y + X}, 1.0f, {1.f, 0.18f, 0.2f, 0.92f});
+                        trajNode->drawSegment({dp.x - X, dp.y + X}, {dp.x + X, dp.y - X}, 1.0f, {1.f, 0.18f, 0.2f, 0.92f});
+                    }
+                }
+            }
+            for (auto const& pt : m_fields->m_solver->recentClickMarkers()) {
+                trajNode->drawDot(pt, 3.2f, {1.0f, 0.90f, 0.18f, 0.92f});
+            }
         }
     }
 
@@ -650,9 +757,37 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
             this->enforceBotTimingDeterminism();
             muteAudioForScan();
 
+            // Mount live hitbox + predicted trajectory draw nodes inside m_objectLayer space
+            if (m_debugDrawNode && m_debugDrawNode->getParent()) {
+                auto* hbNode = CCDrawNode::create();
+                hbNode->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
+                hbNode->m_bUseArea = false;
+                hbNode->setID("gdpp-scan-hitboxes"_spr);
+                m_debugDrawNode->getParent()->addChild(hbNode, 1402);
+                m_fields->m_autoplayDrawNode = hbNode;
+
+                auto* trNode = CCDrawNode::create();
+                trNode->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
+                trNode->m_bUseArea = false;
+                trNode->setID("gdpp-scan-trajectories"_spr);
+                m_debugDrawNode->getParent()->addChild(trNode, 1403);
+                m_fields->m_trajectoryDrawNode = trNode;
+            }
+
             auto winSize = CCDirector::sharedDirector()->getWinSize();
             WeakRef<GDPPSafeNoclipPlayLayer> selfRef = this;
             auto* overlay = gdpp::solver::ScanOverlayLayer::create(
+                winSize,
+                [selfRef]() {
+                    if (auto self = selfRef.lock(); self && self->m_fields->m_solver) {
+                        self->m_fields->m_solver->cycleSpeedMode();
+                    }
+                },
+                [selfRef]() {
+                    if (auto self = selfRef.lock(); self && self->m_fields->m_solver) {
+                        self->m_fields->m_solver->toggleHitboxes();
+                    }
+                },
                 [selfRef]() {
                     if (auto self = selfRef.lock(); self && self->m_fields->m_solver) {
                         self->m_fields->m_solver->requestSavePartial();
@@ -664,7 +799,6 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
                     }
                 }
             );
-            overlay->setPosition({winSize.width * 0.5f, winSize.height * 0.5f});
             if (m_uiLayer) {
                 m_uiLayer->addChild(overlay, 980);
             }
@@ -738,14 +872,31 @@ class $modify(GDPPSafeNoclipPlayLayer, PlayLayer) {
         return true;
     }
 
+    void playEndAnimationToPos(cocos2d::CCPoint p0) {
+        if (gdpp::solver::InEngineSolver::isPredicting()) return;
+        PlayLayer::playEndAnimationToPos(p0);
+    }
+
     void updateVisibility(float dt) override {
         PlayLayer::updateVisibility(dt);
-        if (m_fields->m_autoplayDrawNode && gdpp::core::SessionManager::get().isAutoplay()) {
-            this->drawAutoplayHitboxes();
+        if (gdpp::solver::InEngineSolver::isPredicting()) return;
+        auto& session = gdpp::core::SessionManager::get();
+        if (m_fields->m_autoplayDrawNode) {
+            if (session.isInEngineScanning()) {
+                this->drawHitboxesOverlay(true);
+            } else if (session.isAutoplay()) {
+                this->drawHitboxesOverlay(false);
+            }
         }
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) override {
+        if (m_fields->m_solver && m_fields->m_solver->isPredictionPlayer(player)) {
+            if (object != m_anticheatSpike) {
+                m_fields->m_solver->notifyPredictionDied();
+            }
+            return;
+        }
         if (object == m_anticheatSpike) {
             return PlayLayer::destroyPlayer(player, object);
         }
@@ -1094,21 +1245,36 @@ class $modify(GDPPSafeNoclipLevel, GJGameLevel) {
 
 class $modify(GDPPSafeNoclipPlayer, PlayerObject) {
     void tryPlaceCheckpoint() {
-        if (gdpp::solver::InEngineSolver::isStepping()) {
+        if (gdpp::solver::InEngineSolver::isStepping() || gdpp::solver::InEngineSolver::isPredicting()) {
             return;
         }
         PlayerObject::tryPlaceCheckpoint();
     }
 
     void playSpiderDashEffect(cocos2d::CCPoint from, cocos2d::CCPoint to) {
-        if (gdpp::solver::InEngineSolver::isStepping()) {
+        if (gdpp::solver::InEngineSolver::isStepping() || gdpp::solver::InEngineSolver::isPredicting()) {
             return;
         }
         PlayerObject::playSpiderDashEffect(from, to);
     }
 
+    void ringJump(RingObject* p0, bool p1) {
+        if (gdpp::solver::InEngineSolver::isPredicting()) {
+            return;
+        }
+        PlayerObject::ringJump(p0, p1);
+    }
+
+    void update(float dt) override {
+        PlayerObject::update(dt);
+        if (!gdpp::solver::InEngineSolver::isPredicting() && dt > 0.f && dt < 1.f) {
+            gdpp::solver::InEngineSolver::setLastPlayerUpdateDt(dt);
+        }
+    }
+
     void incrementJumps() {
-        if (gdpp::core::SessionManager::get().isSafeModeEnforced()) {
+        if (gdpp::core::SessionManager::get().isSafeModeEnforced() ||
+            gdpp::solver::InEngineSolver::isPredicting()) {
             return;
         }
         PlayerObject::incrementJumps();

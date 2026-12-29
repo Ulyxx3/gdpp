@@ -312,4 +312,58 @@ namespace gdpp::core {
         return result;
     }
 
+    float scoreLookaheadCandidate(LookaheadCandidateMetrics const& m) noexcept {
+        float score = 0.f;
+        if (m.survivedFullHorizon) {
+            score += 10000.f;
+        } else {
+            score += static_cast<float>(m.survivedTicks) * 14.0f;
+            score += std::max(0.f, m.maxX - m.startX) * 0.8f;
+        }
+
+        score += std::clamp(m.minRedClearance, 0.f, 45.f) * 3.0f;
+
+        if (!m.changesHoldState) {
+            score += m.survivedFullHorizon ? 140.f : 8.f;
+        } else {
+            score -= m.survivedFullHorizon ? 55.f : 20.f;
+            if (m.holdDurationTicks > 0u && m.holdDurationTicks < 8u) {
+                score -= 120.f;
+            }
+            const float excessCps = std::max(0.f, m.localCps - 7.5f);
+            score -= excessCps * 20.f;
+        }
+        return score;
+    }
+
+    LookaheadDecision selectBestLookaheadOption(
+        std::vector<LookaheadCandidateMetrics> const& options,
+        uint32_t dangerThresholdTicks
+    ) noexcept {
+        LookaheadDecision decision;
+        if (options.empty()) {
+            decision.allOptionsDieSoon = true;
+            return decision;
+        }
+
+        bool anySurvivesPastDanger = false;
+        decision.bestIndex = 0;
+        decision.bestScore = -1e30f;
+
+        for (size_t i = 0; i < options.size(); ++i) {
+            auto const& opt = options[i];
+            if (opt.survivedFullHorizon || opt.survivedTicks >= dangerThresholdTicks) {
+                anySurvivesPastDanger = true;
+            }
+            const float s = scoreLookaheadCandidate(opt);
+            if (s > decision.bestScore) {
+                decision.bestScore = s;
+                decision.bestIndex = i;
+            }
+        }
+
+        decision.allOptionsDieSoon = !anySurvivesPastDanger;
+        return decision;
+    }
+
 } // namespace gdpp::core

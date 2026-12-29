@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/RouteHumanizer.hpp"
 #include "core/SessionManager.hpp"
 #include "core/Types.hpp"
 #include "hooks/BotPracticeFix.hpp"
@@ -14,8 +15,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
-#include <map>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -25,16 +27,34 @@ namespace gdpp::solver {
         Idle,
         Init,
         FastForwardSeed,
-        Searching,
+        Solving,
         Pruning,
         CenteringWindows,
         FinalVerifyCapture,
         Done
     };
 
-    /// @brief Time-sliced In-Engine Route Solver & Exact Window Analyzer running directly
-    /// inside `PlayLayer` with `CheckpointObject` + `BotCheckpointData` snapshots.
-    /// Guarantees 100% GD 2.2 physics/trigger parity and exact tick parity with Autoplay.
+    enum class SolverSpeedMode : uint8_t {
+        Watch1x = 0, // ~4 ticks per frame (real-time 240 TPS at 60 FPS)
+        Fast4x  = 1, // ~16 ticks per frame (default — smooth live viewing!)
+        Max     = 2  // Full 13ms wall-clock budget per rendered frame
+    };
+
+    /// @brief Visual trajectory arc produced by the `ShowTrajectory`-style ghost predictor.
+    struct PredictedArc {
+        std::vector<cocos2d::CCPoint> points;
+        bool died = false;
+        bool chosen = false;
+        cocos2d::CCPoint deathPos{};
+        uint32_t survivedTicks = 0;
+        std::string label;
+    };
+
+    /// @brief `ShowTrajectory`-powered Predictive Lookahead Route Solver & Exact Window Analyzer
+    /// running live inside `PlayLayer`. Uses cloned ghost `PlayerObject`s (matching `eclipse_ulyx`'s
+    /// `ShowTrajectory.cpp`) to project Hold / Release / Click / Orb trajectories ahead of the player,
+    /// commits the best surviving human action in real time, and falls back to `CheckpointObject`
+    /// backtracking whenever all immediate options hit a trap.
     class InEngineSolver {
     public:
         using FinishCallback = std::function<void(bool completedScan, bool openEditor)>;
@@ -46,7 +66,6 @@ namespace gdpp::solver {
         InEngineSolver(InEngineSolver const&) = delete;
         InEngineSolver& operator=(InEngineSolver const&) = delete;
 
-        /// @brief Configures a new scan/analyze run using `request`.
         void begin(
             PlayLayer* pl,
             gdpp::core::InEngineScanRequest request,
@@ -55,39 +74,51 @@ namespace gdpp::solver {
             FinishCallback onFinish
         );
 
-        /// @brief Releases all `Ref<CheckpointObject>` handles immediately before teardown.
+        /// @brief Releases all `Ref<CheckpointObject>` handles and nulls ghost players before teardown.
         void shutdown();
 
-        /// @brief Requests saving the best partial route immediately (runs quick snapshot & exits).
         void requestSavePartial();
-
-        /// @brief Requests immediate cancellation & teardown.
         void requestCancel();
+        void cycleSpeedMode();
+        void toggleHitboxes();
 
-        /// @brief Runs time-sliced `GJBaseGameLayer::update(1/240)` micro-steps up to `budgetMs`.
         void stepFrameBudget(
             PlayLayer* pl,
-            std::function<void(float dt)> const& callOriginalUpdate,
-            double budgetMs = 12.5
+            std::function<void(float dt)> const& callOriginalUpdate
         );
 
-        /// @brief Called strictly inside `GJBaseGameLayer::processQueuedButtons` for 1-to-1
-        /// tick parity with Autoplay playback (`frame = m_gameState.m_currentProgress / 2`).
+        /// @brief Applied strictly inside `GJBaseGameLayer::processQueuedButtons` for exact
+        /// 1-to-1 tick parity with Autoplay (`frame = m_gameState.m_currentProgress / 2`).
         void onProcessQueuedButtons(GJBaseGameLayer* bgl);
 
-        /// @brief Intercepted from `PlayLayer::destroyPlayer` (no death effects/audio/attempts).
         void notifyBranchDied(PlayerObject* player, GameObject* obj);
-
-        /// @brief Intercepted from `PlayLayer::levelComplete` (no rewards/animations/submissions).
         void notifyBranchCompleted();
+        void notifyPredictionDied();
 
-        /// @brief True while inside an inner `GJBaseGameLayer::update(1/240)` solver tick
-        /// (used to suppress cosmetic streaks/shines/particles without skipping `updateVisibility`).
+        [[nodiscard]] bool isPredictionPlayer(PlayerObject const* player) const noexcept {
+            return player != nullptr && (player == m_simPlayer1 || player == m_simPlayer2);
+        }
+
+        static void setLastPlayerUpdateDt(float dt) noexcept {
+            if (dt > 0.f && dt < 1.f) {
+                s_lastPlayerUpdateDt = dt;
+            }
+        }
+
         [[nodiscard]] static bool isStepping() noexcept { return s_isStepping; }
+        [[nodiscard]] static bool isPredicting() noexcept { return s_isPredicting; }
         [[nodiscard]] bool isRunning() const noexcept {
             return m_stage != SolverStage::Idle && m_stage != SolverStage::Done;
         }
+        [[nodiscard]] bool showHitboxes() const noexcept { return m_showHitboxes; }
+        [[nodiscard]] SolverSpeedMode speedMode() const noexcept { return m_speedMode; }
         [[nodiscard]] SolverStage stage() const noexcept { return m_stage; }
+        [[nodiscard]] std::vector<PredictedArc> const& lastPredictedArcs() const noexcept {
+            return m_lastPredictedArcs;
+        }
+        [[nodiscard]] std::deque<cocos2d::CCPoint> const& recentClickMarkers() const noexcept {
+            return m_recentClickMarkers;
+        }
 
     private:
         struct SavedCheckpoint {
@@ -100,64 +131,69 @@ namespace gdpp::solver {
             bool holdingP2 = false;
         };
 
-        struct SearchNode {
+        struct BacktrackPoint {
             SavedCheckpoint cp;
-            std::vector<gdpp::core::TickInput> inputs; // Full history from 0 to cp.tick
-            float score = 0.f;
-            float minClearance = 0.f;
-            uint32_t totalClicks = 0;
-            uint32_t microTaps = 0;
-            bool fineExpanded = false;
-            bool expanded = false;
+            size_t inputPrefixLen = 0;
+            uint8_t nextAltIdx = 0;
         };
 
-        struct CandidateAction {
-            std::vector<gdpp::core::TickInput> deltaInputs;
-            uint32_t durationTicks = 0;
-            uint32_t microTapAdd = 0;
+        struct TransitionOffset {
+            uint32_t offsetTicks = 0;
+            bool isPress = false;
+        };
+
+        struct CandidatePlan {
+            gdpp::core::LookaheadActionKind kind = gdpp::core::LookaheadActionKind::Coast;
+            std::vector<TransitionOffset> transitions;
+            bool changesHoldState = false;
+            uint16_t holdDurationTicks = 0;
+            std::string label;
         };
 
         struct SensorInfo {
             gdpp::core::PlayerMode mode = gdpp::core::PlayerMode::Cube;
             bool isShipLike = false;
+            bool isUpsideDown = false;
+            bool isOnGround = true;
+            float playerX = 0.f;
+            float playerY = 15.f;
+            float speedMult = 1.f;
             bool hasUpcomingOrb = false;
             float nextOrbX = 0.f;
             float nextOrbY = 0.f;
             bool nextOrbIsDash = false;
-            bool hasUpcomingHazard = false;
-            float corridorCenterY = 120.f;
-            float minHazardClearance = 60.f;
-            float playerX = 0.f;
-            float playerY = 15.f;
-            bool isUpsideDown = false;
-            bool isOnGround = true;
-            bool isDual = false;
-            float speedMult = 1.f;
+            bool hasUpcomingPortal = false;
         };
 
-        void stepOneTick(
-            PlayLayer* pl,
-            std::function<void(float dt)> const& callOriginalUpdate
-        );
+        void ensureGhostPlayers(PlayLayer* pl);
+        void stepOneTick(PlayLayer* pl, std::function<void(float dt)> const& callOriginalUpdate);
         SavedCheckpoint captureCheckpoint(PlayLayer* pl, bool holdP1, bool holdP2);
         void restoreCheckpoint(PlayLayer* pl, SavedCheckpoint const& cp);
         void syncHoldState(PlayLayer* pl, bool holdP1, bool holdP2);
         void setActivePlayback(std::vector<gdpp::core::TickInput> const& inputs, uint32_t startTick);
         void releaseAllCheckpoints();
-        void pruneFrontierMemory();
         void refreshOverlay(PlayLayer* pl);
 
         [[nodiscard]] SensorInfo senseUpcoming(PlayLayer* pl) const;
-        [[nodiscard]] std::vector<CandidateAction> generateCandidates(
+        [[nodiscard]] PredictedArc rolloutCandidate(
+            PlayLayer* pl,
+            CandidatePlan const& plan,
+            uint32_t horizonTicks,
+            float& outMinRedClearance,
+            float& outMaxX
+        );
+        [[nodiscard]] std::vector<CandidatePlan> buildLookaheadCandidates(
             SensorInfo const& sensor,
-            uint32_t currentTick,
             bool currentlyHolding,
-            bool fineMode
+            bool coastDied,
+            uint32_t coastDeathStep
         ) const;
+        void commitDecisionPlan(uint32_t currentTick, CandidatePlan const& plan);
+        bool tryBacktrack(PlayLayer* pl);
 
-        void runInitStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
+        void runInitStep(PlayLayer* pl);
         void runFastForwardSeedStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
-        void runSearchStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
+        void runSolvingStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runPruneStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runCenterWindowStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
         void runFinalVerifyStep(PlayLayer* pl, std::function<void(float)> const& origUpdate);
@@ -166,6 +202,8 @@ namespace gdpp::solver {
         void finalizeAndFinish(PlayLayer* pl, bool verified, std::string confidence);
 
         static bool s_isStepping;
+        static bool s_isPredicting;
+        static float s_lastPlayerUpdateDt;
 
         gdpp::core::InEngineScanRequest m_request;
         ClickSimulateFn m_simulateClick;
@@ -173,43 +211,50 @@ namespace gdpp::solver {
         FinishCallback m_onFinish;
 
         SolverStage m_stage = SolverStage::Idle;
+        SolverSpeedMode m_speedMode = SolverSpeedMode::Fast4x;
+        bool m_showHitboxes = true;
         bool m_branchDied = false;
         bool m_branchCompleted = false;
+        bool m_predDied = false;
         bool m_savePartialRequested = false;
         bool m_cancelRequested = false;
         bool m_finishedFired = false;
 
-        // Active playback cursor (shared with exact Autoplay parity hook)
+        // Ghost players (owned by PlayLayer::m_objectLayer; safely nulled on shutdown)
+        PlayerObject* m_simPlayer1 = nullptr;
+        PlayerObject* m_simPlayer2 = nullptr;
+
+        // Live playback inputs (applied strictly inside processQueuedButtons)
         std::vector<gdpp::core::TickInput> m_playbackInputs;
         size_t m_playbackCursor = 0;
         bool m_liveHoldingP1 = false;
         bool m_liveHoldingP2 = false;
 
-        // Stage 1: Checkpointed Best-First Beam Search along X slices
-        std::map<int32_t, std::vector<SearchNode>> m_slices;
-        std::vector<CandidateAction> m_pendingCandidates;
-        size_t m_pendingCandIdx = 0;
-        SearchNode m_activeBaseNode;
-        bool m_hasActiveBranch = false;
-        uint32_t m_branchEndTick = 0;
-        float m_branchMinClearance = 120.f;
-        uint32_t m_branchCount = 0;
-        uint32_t m_backtrackRemaining = 0;
-        uint32_t m_deadEndStreak = 0;
+        // Stage 1: Live Predictive Lookahead + Backtracking state
+        std::vector<gdpp::core::TickInput> m_liveInputs;
+        std::vector<BacktrackPoint> m_backtrackStack;
+        uint32_t m_lastCheckpointTick = 0;
+        uint32_t m_nextDecisionTick = 0;
+        uint32_t m_lastDecisionTick = 0;
+        uint32_t m_backtrackCount = 0;
+        uint32_t m_totalRetries = 0;
         float m_bestX = 0.f;
         float m_levelLengthX = 1.f;
         std::vector<gdpp::core::TickInput> m_bestInputs;
+        std::string m_currentDecisionText = "INIT";
+        std::string m_lastLookaheadText = "LA: --";
+        std::vector<PredictedArc> m_lastPredictedArcs;
+        std::deque<cocos2d::CCPoint> m_recentClickMarkers;
 
-        // Stage 2: Click Pruning (real PlayLayer verification)
+        // Stage 2: Click Pruning
         std::vector<SavedCheckpoint> m_milestones;
         std::vector<gdpp::core::TickInput> m_pruneInputs;
-        size_t m_pruneIdx = 0; // Iterates press pairs right-to-left
         std::vector<std::pair<uint32_t, uint32_t>> m_prunePairs;
+        size_t m_pruneIdx = 0;
         std::vector<gdpp::core::TickInput> m_trialInputs;
         uint32_t m_trialEndTick = 0;
         bool m_trialRunning = false;
         bool m_pruneCapturedMilestones = false;
-        uint32_t m_milestoneStride = 480;
 
         // Stage 3: Exact Window Measurement & Centering
         std::vector<SavedCheckpoint> m_fineCps;
@@ -227,7 +272,6 @@ namespace gdpp::solver {
         bool m_centerTrialRunning = false;
         uint32_t m_centerTrialEndTick = 0;
         std::vector<gdpp::core::TickInput> m_centerCandidate;
-        uint32_t m_centerMaxPerturb = 32; // Up to +/-32 ticks (exact ~266ms window)
 
         // Stage 4: Final 0% -> 100% Exact Playback Verification & Snapshot
         bool m_finalStarted = false;
@@ -237,9 +281,6 @@ namespace gdpp::solver {
         // Telemetry
         std::chrono::steady_clock::time_point m_startTime;
         std::chrono::steady_clock::time_point m_lastOverlayUpdate;
-        uint64_t m_totalTicksStepped = 0;
-        uint64_t m_ticksSinceHud = 0;
-        uint32_t m_lastTicksPerSec = 0;
     };
 
 } // namespace gdpp::solver
